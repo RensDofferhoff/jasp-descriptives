@@ -1,0 +1,18 @@
+{
+  "manifest_version": 1,
+  "name": "jaspDescriptivesNeo",
+  "title": "Descriptives (NEO)",
+  "version": "0.1.0",
+  "runtime": "python",
+  "package": "jasp_descriptives",
+  "protocol_version": 1,
+  "ui_api": 1,
+  "author": "JASP Team",
+  "maintainer": "JASP Team <info@jasp-stats.org>",
+  "website": "jasp-stats.org",
+  "license": "GPL (>= 2)",
+  "description": "Descriptive statistics, frequency tables, stem-and-leaf tables, association matrices, and interactive distribution, boxplot, scatter, Q-Q, Pareto, Likert, and heatmap plots powered by the NEO Python SDK and Vega-Lite.",
+  "analyses": [
+    "Descriptives"
+  ]
+}

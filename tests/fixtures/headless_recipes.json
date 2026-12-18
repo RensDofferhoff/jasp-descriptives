@@ -1,0 +1,10 @@
+{
+  "default_dataset": "debug.csv",
+  "analyses": {
+    "Descriptives": {
+      "options": {
+        "variables": ["contNormal", "contGamma", "facGender"]
+      }
+    }
+  }
+}
