@@ -1213,7 +1213,7 @@ def test_parity_plots_loess_qq_guards_and_palettes() -> None:
     hm_sorted_rows = next(v for v in hm_sorted.to_dict()["datasets"].values() if isinstance(v, list) and v and "value" in v[0])
     assert hm_sorted_rows[0]["value"] == "A"
 
-    # Palette wiring: colorblind leaves default scheme undefined; viridis sets scheme='viridis'
+    # Palette wiring: colorblind uses canonical Okabe-Ito (#E69F00); viridis uses canonical viridis (#440154)
     sc_default = plots.scatter_plot_chart(
         np.array([1.0, 2.0, 3.0]),
         np.array([1.0, 2.0, 3.0]),
@@ -1230,8 +1230,9 @@ def test_parity_plots_loess_qq_guards_and_palettes() -> None:
         groups=["A", "B", "A"],
         color_palette="viridis",
     ).to_dict()
-    assert "viridis" not in json.dumps(sc_default)
-    assert "viridis" in json.dumps(sc_vir)
+    assert "#E69F00" in json.dumps(sc_default)
+    assert "#440154" not in json.dumps(sc_default)
+    assert "#440154" in json.dumps(sc_vir)
 
     # D11 encoded=True: zero JASP token leakage across tables, footnotes, callouts, and plots
     res_enc = jasp.testing.run(

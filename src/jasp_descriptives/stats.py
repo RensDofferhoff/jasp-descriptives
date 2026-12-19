@@ -627,7 +627,7 @@ def histogram_bin_edges(
                 g1 = abs(float(np.mean(((arr - float(np.mean(arr))) / sd) ** 3)))
             else:
                 g1 = 0.0
-            k = max(1, int(round(1.0 + math.log2(n) + math.log2(1.0 + g1 / sigma_g1))))
+            k = max(1, int(math.ceil(1.0 + math.log2(n) + math.log2(1.0 + g1 / sigma_g1))))
     else:
         k = max(1, int(math.ceil(math.log2(n) + 1.0)))
 

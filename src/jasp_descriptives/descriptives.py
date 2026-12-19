@@ -1034,8 +1034,8 @@ def build_dist_plot_step(
     rugs: bool,
     bin_width_type: str,
     manual_bins: int,
-    plot_width: int = 480,
-    plot_height: int = 320,
+    plot_width: int = 440,
+    plot_height: int = 300,
 ) -> dict[str, Any]:
     df = sub.to_polars()
     global_levels = _ordered_levels_for_col(sub, var) if var_type != "scale" else None
@@ -1131,7 +1131,7 @@ def _build_boxplot_impl(
     use_color_palette: bool,
     color_palette: str,
     qtype: int,
-    plot_width: int = 480,
+    plot_width: int = 460,
     plot_height: int = 320,
 ) -> dict[str, Any]:
     if not (show_box or show_violin or show_jitter):
@@ -1223,7 +1223,7 @@ def build_boxplot_summary_step(
     use_color_palette: bool,
     color_palette: str,
     qtype: int,
-    plot_width: int = 480,
+    plot_width: int = 460,
     plot_height: int = 320,
 ) -> dict[str, Any]:
     """Summary boxplot / violin (no jitter points — O(1) marks, unlimited rows)."""
@@ -1268,7 +1268,7 @@ def build_boxplot_jitter_step(
     use_color_palette: bool,
     color_palette: str,
     qtype: int,
-    plot_width: int = 480,
+    plot_width: int = 460,
     plot_height: int = 320,
 ) -> dict[str, Any]:
     """Boxplot with raw observation-level jitter points (guarded at 50k rows)."""
@@ -1502,7 +1502,7 @@ def build_pie_chart_step(
     split_by: str,
     level: str | None,
     color_palette: str = "colorblind",
-    plot_width: int = 480,
+    plot_width: int = 420,
     plot_height: int = 320,
 ) -> dict[str, Any]:
     df = sub.to_polars()
@@ -1598,6 +1598,7 @@ def build_likert_plot_step(
     split_by: str,
     level: str | None,
     font_size: str,
+    color_palette: str = "colorblind",
 ) -> dict[str, Any]:
     df = sub.to_polars()
     global_levels = {v: _ordered_levels_for_col(sub, v) for v in cat_vars}
@@ -1623,7 +1624,9 @@ def build_likert_plot_step(
         item_pcts[sub.display_name(v)] = [100.0 * cnts[lv] / valid for lv in v_levels]
 
     try:
-        chart = likert_plot_chart(item_pcts, first_levels, font_size=font_size)
+        chart = likert_plot_chart(
+            item_pcts, first_levels, font_size=font_size, color_palette=color_palette
+        )
         return {"chart": chart}
     except ValueError as exc:
         return {"error": str(exc)}
@@ -2350,6 +2353,8 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
             jasp.check_cancelled()
             proj_cols = [var, split_by] if split_by else [var]
             sub = data.select(proj_cols)
+            dist_w = 440 if vtype == "scale" else 460
+            dist_h = 300 if vtype == "scale" else 320
             for l_idx, lvl in enumerate(split_levels):
                 out = build_dist_plot_step(
                     sub,
@@ -2361,8 +2366,8 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                     opts.dist_corr_rug_marks,
                     opts.dist_corr_bin_width_type,
                     opts.dist_corr_manual_bins,
-                    opts.plot_width,
-                    opts.plot_height,
+                    dist_w,
+                    dist_h,
                 )
                 p_title = (
                     f"Distribution — {data.display_name(var)} ({lvl})"
@@ -2382,8 +2387,8 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                         p_title,
                         out["chart"],
                         caption=caption,
-                        width=opts.plot_width,
-                        height=opts.plot_height,
+                        width=dist_w,
+                        height=dist_h,
                     )
 
     # 6. Correlation Matrix Plots (requires >1 scale variable — guarded at 50k rows and 10 scale vars)
@@ -2427,8 +2432,8 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                         opts.box_plot_color_palette,
                         opts.color_palette,
                         opts.quantiles_type,
-                        opts.plot_width,
-                        opts.plot_height,
+                        460,
+                        320,
                     )
                     if "error" in out:
                         report.callout(f"box_err_{v_idx}", out["error"], level="warning", title=p_title)
@@ -2437,8 +2442,8 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                             f"box_{v_idx}",
                             p_title,
                             out["chart"],
-                            width=opts.plot_width,
-                            height=opts.plot_height,
+                            width=460,
+                            height=320,
                         )
         else:
             for v_idx, var in enumerate(scale_vars):
@@ -2456,8 +2461,8 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                     opts.box_plot_color_palette,
                     opts.color_palette,
                     opts.quantiles_type,
-                    opts.plot_width,
-                    opts.plot_height,
+                    460,
+                    320,
                 )
                 if "error" in out:
                     report.callout(f"box_err_{v_idx}", out["error"], level="warning", title=p_title)
@@ -2466,8 +2471,8 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                         f"box_{v_idx}",
                         p_title,
                         out["chart"],
-                        width=opts.plot_width,
-                        height=opts.plot_height,
+                        width=460,
+                        height=320,
                     )
 
     # 8. Interval Plots (scale variables)
@@ -2480,7 +2485,7 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
             if "error" in out:
                 report.callout(f"int_err_{v_idx}", out["error"], level="warning", title=p_title)
             else:
-                report.plot(f"int_{v_idx}", p_title, out["chart"], width=440, height=320)
+                report.plot(f"int_{v_idx}", p_title, out["chart"], width=420, height=300)
 
     # 9. Pie Charts (nominal & ordinal variables)
     if opts.pie_chart and cat_vars:
@@ -2489,7 +2494,7 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
             sub = data.select(proj_cols)
             for l_idx, lvl in enumerate(split_levels):
                 out = build_pie_chart_step(
-                    sub, var, split_by, lvl, opts.color_palette, opts.plot_width, opts.plot_height
+                    sub, var, split_by, lvl, opts.color_palette, 420, 320
                 )
                 p_title = (
                     f"Pie Chart — {data.display_name(var)} ({lvl})"
@@ -2503,8 +2508,8 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                         f"pie_{v_idx}_{l_idx}",
                         p_title,
                         out["chart"],
-                        width=opts.plot_width,
-                        height=opts.plot_height,
+                        width=420,
+                        height=320,
                     )
 
     # 10. Dot Plots (all variables — guarded at 5k rows)
@@ -2607,8 +2612,8 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                     opts.pareto_plot_rule_ci,
                     opts.pareto_shift_accumulation_line,
                     opts.pareto_plot_tilt_x_axis_labels,
-                    opts.plot_width,
-                    opts.plot_height,
+                    480,
+                    320,
                 )
                 if "error" in out:
                     report.callout(f"pareto_err_{v_idx}_{l_idx}", out["error"], level="warning", title=p_title)
@@ -2617,8 +2622,8 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                         f"pareto_{v_idx}_{l_idx}",
                         p_title,
                         out["chart"],
-                        width=opts.plot_width,
-                        height=opts.plot_height,
+                        width=480,
+                        height=320,
                     )
 
     # 14. Likert Plots (categorical variables)
@@ -2629,12 +2634,18 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
             for l_idx, lvl in enumerate(split_levels):
                 p_title = f"Likert Plot ({lvl})" if lvl is not None else "Likert Plot"
                 out = build_likert_plot_step(
-                    sub, tuple(cat_vars), split_by, lvl, opts.likert_plot_font_size
+                    sub, tuple(cat_vars), split_by, lvl, opts.likert_plot_font_size, opts.color_palette
                 )
                 if "error" in out:
                     report.callout(f"likert_err_{l_idx}", out["error"], level="warning", title=p_title)
                 else:
-                    report.plot(f"likert_{l_idx}", p_title, out["chart"], width=560, height=max(200, 60 + 48 * len(cat_vars)))
+                    report.plot(
+                        f"likert_{l_idx}",
+                        p_title,
+                        out["chart"],
+                        width=520,
+                        height=max(180, min(640, 44 * len(cat_vars) + 60)),
+                    )
         else:
             for v_idx, var in enumerate(cat_vars):
                 proj_cols = [var, split_by] if split_by else [var]
@@ -2646,12 +2657,12 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                         else f"Likert Plot — {data.display_name(var)}"
                     )
                     out = build_likert_plot_step(
-                        sub, (var,), split_by, lvl, opts.likert_plot_font_size
+                        sub, (var,), split_by, lvl, opts.likert_plot_font_size, opts.color_palette
                     )
                     if "error" in out:
                         report.callout(f"likert_err_{v_idx}_{l_idx}", out["error"], level="warning", title=p_title)
                     else:
-                        report.plot(f"likert_{v_idx}_{l_idx}", p_title, out["chart"], width=560, height=200)
+                        report.plot(f"likert_{v_idx}_{l_idx}", p_title, out["chart"], width=520, height=180)
 
     # 15. Customizable Frequency Plots (density / histogram / categorical counts-props)
     if opts.density_plot:
