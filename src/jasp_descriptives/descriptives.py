@@ -505,7 +505,7 @@ def compute_variable_summary(
     var_type: VarMeasureType,
     split_by: str,
     level: str | None,
-    # Pass only the exact option knobs affecting this summary so unrelated UI clicks hit CAS!
+    # Pass only the exact active option knobs affecting this summary (inactive ones normalized to None/False)
     want_valid: bool,
     want_missing: bool,
     want_mode: bool,
@@ -515,33 +515,31 @@ def compute_variable_summary(
     want_mean_geom: bool,
     want_mean_harm: bool,
     want_mean_ci: bool,
-    mean_ci_level: float,
-    mean_ci_method: MeanCiMethod,
+    mean_ci_level: float | None,
+    mean_ci_method: MeanCiMethod | None,
     want_sd: bool,
     want_sd_ci: bool,
-    sd_ci_level: float,
-    sd_ci_method: SpreadCiMethod,
+    sd_ci_level: float | None,
+    sd_ci_method: SpreadCiMethod | None,
     want_cv: bool,
     want_mad: bool,
     want_mad_robust: bool,
     want_iqr: bool,
     want_var: bool,
     want_var_ci: bool,
-    var_ci_level: float,
-    var_ci_method: SpreadCiMethod,
-    ci_boot_samples: int,
+    var_ci_level: float | None,
+    var_ci_method: SpreadCiMethod | None,
     want_skew: bool,
     want_kurt: bool,
-    want_shapiro: bool,
     want_range: bool,
     want_min: bool,
     want_max: bool,
     want_quartiles: bool,
     want_eq_groups: bool,
-    eq_groups_n: int,
+    eq_groups_n: int | None,
     want_percentiles: bool,
-    percentile_values: tuple[float, ...],
-    qtype: int,
+    percentile_values: tuple[float, ...] | None,
+    qtype: int | None,
     want_sum: bool,
 ) -> VarSummaryResult:
     df = sub.to_polars()
@@ -553,6 +551,7 @@ def compute_variable_summary(
 
     res = VarSummaryResult(var=var, var_type=var_type, level=level)
     out = res.stats
+    eff_qtype = qtype if qtype is not None else 7
 
     if var_type == "scale":
         arr, valid, missing, has_inf = _extract_scale_array(col)
@@ -564,23 +563,14 @@ def compute_variable_summary(
 
         all_identical = valid > 0 and bool(np.all(arr == arr[0]))
         is_const_finite = valid > 0 and (not has_inf) and bool(np.all(finite == finite[0]))
-        res.identical_footnote = all_identical and (want_skew or want_kurt or want_shapiro)
+        res.identical_footnote = all_identical and (want_skew or want_kurt)
         res.empty_set_footnote = (want_min or want_max) and valid == 0
         res.geom_harm_nonpos_footnote = (
             (want_mean_geom or want_mean_harm) and valid > 0 and bool(np.any(arr <= 0.0))
         )
 
-        if want_mode:
-            if valid == 0 or has_inf:
-                out["mode"] = math.nan
-            elif valid == 1:
-                out["mode"] = float(finite[0])
-            else:
-                m_val, n_modes = compute_mode_continuous(finite)
-                out["mode"] = m_val
-                res.multimodal_footnote = n_modes > 1
         if want_median:
-            out["median"] = r_quantile_scalar(arr, 0.5, qtype=qtype) if valid > 0 else math.nan
+            out["median"] = r_quantile_scalar(arr, 0.5, qtype=eff_qtype) if valid > 0 else math.nan
         if want_mean:
             if valid == 0:
                 out["mean"] = math.nan
@@ -602,15 +592,13 @@ def compute_variable_summary(
         if want_mean_harm:
             out["mean_harm"] = harmonic_mean(arr) if valid > 0 else math.nan
 
-        seed_prefix = f"{sub.display_name(var)}:{level or ''}"
         if want_mean_ci:
+            assert mean_ci_level is not None and mean_ci_method is not None
             lo, hi = (
                 mean_ci(
                     finite,
                     ci_level=mean_ci_level,
                     method=mean_ci_method,
-                    n_boot=ci_boot_samples,
-                    seed_tag=f"mean:{seed_prefix}",
                 )
                 if valid > 0 and not has_inf
                 else (math.nan, math.nan)
@@ -625,13 +613,12 @@ def compute_variable_summary(
             else:
                 out["sd"] = float(np.std(arr, ddof=1))
         if want_sd_ci:
+            assert sd_ci_level is not None and sd_ci_method is not None
             lo, hi = (
                 sd_ci(
                     finite,
                     ci_level=sd_ci_level,
                     method=sd_ci_method,
-                    n_boot=ci_boot_samples,
-                    seed_tag=f"sd:{seed_prefix}",
                 )
                 if valid > 0 and not has_inf
                 else (math.nan, math.nan)
@@ -655,7 +642,7 @@ def compute_variable_summary(
                 out["mad_robust"] = m_rob
         if want_iqr:
             if valid > 0:
-                q75, q25 = r_quantile(arr, [0.75, 0.25], qtype=qtype).tolist()
+                q75, q25 = r_quantile(arr, [0.75, 0.25], qtype=eff_qtype).tolist()
                 with np.errstate(invalid="ignore"):
                     out["iqr"] = float(q75 - q25)
             else:
@@ -668,13 +655,12 @@ def compute_variable_summary(
             else:
                 out["variance"] = float(np.var(arr, ddof=1))
         if want_var_ci:
+            assert var_ci_level is not None and var_ci_method is not None
             lo, hi = (
                 variance_ci(
                     finite,
                     ci_level=var_ci_level,
                     method=var_ci_method,
-                    n_boot=ci_boot_samples,
-                    seed_tag=f"var:{seed_prefix}",
                 )
                 if valid > 0 and not has_inf
                 else (math.nan, math.nan)
@@ -687,10 +673,6 @@ def compute_variable_summary(
         if want_kurt:
             out["kurtosis"] = kurtosis_spss(finite) if not has_inf else math.nan
             out["se_kurtosis"] = sek_spss(valid)
-        if want_shapiro:
-            w_stat, p_val = shapiro_wilk(finite) if not has_inf else (math.nan, math.nan)
-            out["shapiro_w"] = w_stat
-            out["shapiro_p"] = p_val
         if want_range:
             if valid == 0:
                 out["range"] = math.nan
@@ -709,18 +691,18 @@ def compute_variable_summary(
             out["max"] = float(np.max(arr)) if valid > 0 else float("-inf")
         if want_quartiles:
             if valid > 0:
-                q1, q2, q3 = r_quantile(arr, [0.25, 0.5, 0.75], qtype=qtype).tolist()
+                q1, q2, q3 = r_quantile(arr, [0.25, 0.5, 0.75], qtype=eff_qtype).tolist()
                 out["q1"], out["q2"], out["q3"] = q1, q2, q3
             else:
                 out["q1"] = out["q2"] = out["q3"] = math.nan
-        if want_eq_groups:
+        if want_eq_groups and eq_groups_n is not None:
             probs = [i / eq_groups_n for i in range(1, eq_groups_n)]
-            qs = r_quantile(arr, probs, qtype=qtype).tolist() if valid > 0 else [math.nan] * len(probs)
+            qs = r_quantile(arr, probs, qtype=eff_qtype).tolist() if valid > 0 else [math.nan] * len(probs)
             for i, qv in enumerate(qs, start=1):
                 out[f"eg_{i}"] = qv
-        if want_percentiles:
+        if want_percentiles and percentile_values is not None:
             probs = [p / 100.0 for p in percentile_values]
-            qs = r_quantile(arr, probs, qtype=qtype).tolist() if valid > 0 else [math.nan] * len(probs)
+            qs = r_quantile(arr, probs, qtype=eff_qtype).tolist() if valid > 0 else [math.nan] * len(probs)
             for p_val, qv in zip(percentile_values, qs):
                 out[f"pc_{p_val:g}"] = qv
         if want_sum:
@@ -752,17 +734,17 @@ def compute_variable_summary(
         wants_any_q = (
             want_median or want_iqr or want_quartiles or want_eq_groups or want_percentiles
         )
-        res.ordinal_qtype_footnote = wants_any_q and qtype not in (1, 3)
-        eff_qtype = ordinal_quantile_type(qtype)
+        res.ordinal_qtype_footnote = wants_any_q and eff_qtype not in (1, 3)
+        ord_qtype = ordinal_quantile_type(eff_qtype)
         # Map values to 1-based ordinal rank in `levels`
         rank_map = {lv: i + 1 for i, lv in enumerate(levels)}
         ranks = np.array([rank_map[s] for s in str_vals if s in rank_map], dtype=np.float64)
 
         if want_median:
-            out["median"] = ordinal_quantile(ranks, levels, [0.5], qtype=eff_qtype)[0]
+            out["median"] = ordinal_quantile(ranks, levels, [0.5], qtype=ord_qtype)[0]
         if want_iqr:
             if len(ranks) > 0:
-                q75, q25 = r_quantile(ranks, [0.75, 0.25], qtype=eff_qtype).tolist()
+                q75, q25 = r_quantile(ranks, [0.75, 0.25], qtype=ord_qtype).tolist()
                 iqr_val = float(q75 - q25)
                 out["iqr"] = int(round(iqr_val)) if iqr_val.is_integer() else iqr_val
             else:
@@ -772,19 +754,56 @@ def compute_variable_summary(
         if want_max:
             out["max"] = levels[int(ranks.max()) - 1] if len(ranks) > 0 else None
         if want_quartiles:
-            q1, q2, q3 = ordinal_quantile(ranks, levels, [0.25, 0.5, 0.75], qtype=eff_qtype)
+            q1, q2, q3 = ordinal_quantile(ranks, levels, [0.25, 0.5, 0.75], qtype=ord_qtype)
             out["q1"], out["q2"], out["q3"] = q1, q2, q3
-        if want_eq_groups:
+        if want_eq_groups and eq_groups_n is not None:
             probs = [i / eq_groups_n for i in range(1, eq_groups_n)]
-            qs = ordinal_quantile(ranks, levels, probs, qtype=eff_qtype)
+            qs = ordinal_quantile(ranks, levels, probs, qtype=ord_qtype)
             for i, qv in enumerate(qs, start=1):
                 out[f"eg_{i}"] = qv
-        if want_percentiles:
+        if want_percentiles and percentile_values is not None:
             probs = [p / 100.0 for p in percentile_values]
-            qs = ordinal_quantile(ranks, levels, probs, qtype=eff_qtype)
+            qs = ordinal_quantile(ranks, levels, probs, qtype=ord_qtype)
             for p_val, qv in zip(percentile_values, qs):
                 out[f"pc_{p_val:g}"] = qv
     return res
+
+
+@jasp.step
+def compute_continuous_mode_step(
+    sub: jasp.DatasetView,
+    var: str,
+    split_by: str,
+    level: str | None,
+) -> dict[str, Any]:
+    df = sub.to_polars()
+    if split_by and level is not None:
+        df = _filter_split_level(df, split_by, level)
+    arr, valid, _, has_inf = _extract_scale_array(df.get_column(var))
+    if valid == 0 or has_inf:
+        return {"mode": math.nan, "multimodal": False}
+    if valid == 1:
+        return {"mode": float(arr[0]), "multimodal": False}
+    m_val, n_modes = compute_mode_continuous(arr)
+    return {"mode": m_val, "multimodal": n_modes > 1}
+
+
+@jasp.step
+def compute_shapiro_wilk_step(
+    sub: jasp.DatasetView,
+    var: str,
+    split_by: str,
+    level: str | None,
+) -> dict[str, Any]:
+    df = sub.to_polars()
+    if split_by and level is not None:
+        df = _filter_split_level(df, split_by, level)
+    arr, valid, _, has_inf = _extract_scale_array(df.get_column(var))
+    all_identical = valid > 0 and bool(np.all(arr == arr[0]))
+    if has_inf:
+        return {"shapiro_w": math.nan, "shapiro_p": math.nan, "identical": all_identical}
+    w_stat, p_val = shapiro_wilk(arr)
+    return {"shapiro_w": w_stat, "shapiro_p": p_val, "identical": all_identical}
 
 
 @jasp.step
@@ -884,73 +903,51 @@ def _guard_bootstrap_ci(sub: jasp.DatasetView) -> None:
 
 
 @jasp.step(
+    cache="always",
     max_rows=50_000,
     limit_id="descriptives_bootstrap_ci",
     title="Bootstrap confidence intervals",
 )
-def compute_bootstrap_cis(
+def compute_bootstrap_ci_stat(
     sub: jasp.DatasetView,
     var: str,
     split_by: str,
     level: str | None,
-    want_mean_boot: bool,
-    mean_ci_level: float,
-    want_sd_boot: bool,
-    sd_ci_level: float,
-    want_var_boot: bool,
-    var_ci_level: float,
-    ci_boot_samples: int,
-) -> dict[str, float]:
+    stat_kind: Literal["mean", "sd", "var"],
+    ci_level: float,
+    n_boot: int,
+) -> tuple[float, float]:
     df = sub.to_polars()
     if split_by and level is not None:
         df = _filter_split_level(df, split_by, level)
     arr, valid, _, has_inf = _extract_scale_array(df.get_column(var))
     finite = arr[np.isfinite(arr)] if has_inf else arr
-    seed_prefix = f"{sub.display_name(var)}:{level or ''}"
-    out: dict[str, float] = {}
-    if want_mean_boot:
-        lo, hi = (
-            mean_ci(
-                finite,
-                ci_level=mean_ci_level,
-                method="bootstrap",
-                n_boot=ci_boot_samples,
-                seed_tag=f"mean:{seed_prefix}",
-            )
-            if valid > 0 and not has_inf
-            else (math.nan, math.nan)
+    if valid <= 0 or has_inf:
+        return (math.nan, math.nan)
+    seed_tag = f"{stat_kind}:{var}:{level or ''}"
+    if stat_kind == "mean":
+        return mean_ci(
+            finite,
+            ci_level=ci_level,
+            method="bootstrap",
+            n_boot=n_boot,
+            seed_tag=seed_tag,
         )
-        out["mean_ci_ub"] = hi
-        out["mean_ci_lb"] = lo
-    if want_sd_boot:
-        lo, hi = (
-            sd_ci(
-                finite,
-                ci_level=sd_ci_level,
-                method="bootstrap",
-                n_boot=ci_boot_samples,
-                seed_tag=f"sd:{seed_prefix}",
-            )
-            if valid > 0 and not has_inf
-            else (math.nan, math.nan)
+    if stat_kind == "sd":
+        return sd_ci(
+            finite,
+            ci_level=ci_level,
+            method="bootstrap",
+            n_boot=n_boot,
+            seed_tag=seed_tag,
         )
-        out["sd_ci_ub"] = hi
-        out["sd_ci_lb"] = lo
-    if want_var_boot:
-        lo, hi = (
-            variance_ci(
-                finite,
-                ci_level=var_ci_level,
-                method="bootstrap",
-                n_boot=ci_boot_samples,
-                seed_tag=f"var:{seed_prefix}",
-            )
-            if valid > 0 and not has_inf
-            else (math.nan, math.nan)
-        )
-        out["var_ci_ub"] = hi
-        out["var_ci_lb"] = lo
-    return out
+    return variance_ci(
+        finite,
+        ci_level=ci_level,
+        method="bootstrap",
+        n_boot=n_boot,
+        seed_tag=seed_tag,
+    )
 
 
 @jasp.step(
@@ -1030,10 +1027,10 @@ def build_dist_plot_step(
     var_type: VarMeasureType,
     split_by: str,
     level: str | None,
-    display_density: bool,
-    rugs: bool,
-    bin_width_type: str,
-    manual_bins: int,
+    display_density: bool | None,
+    rugs: bool | None,
+    bin_width_type: str | None,
+    manual_bins: int | None,
     plot_width: int = 440,
     plot_height: int = 300,
 ) -> dict[str, Any]:
@@ -1051,10 +1048,10 @@ def build_dist_plot_step(
         chart, capped_fd = distribution_histogram(
             arr,
             sub.display_name(var),
-            display_density=display_density,
-            rugs=rugs,
-            bin_width_type=bin_width_type,
-            manual_bins=manual_bins,
+            display_density=bool(display_density),
+            rugs=bool(rugs),
+            bin_width_type=bin_width_type or "sturges",
+            manual_bins=manual_bins if manual_bins is not None else 30,
             width=plot_width,
             height=plot_height,
         )
@@ -1097,7 +1094,7 @@ def build_corr_matrix_plot_step(
     display_density: bool,
     rugs: bool,
     bin_width_type: str,
-    manual_bins: int,
+    manual_bins: int | None,
 ) -> dict[str, Any]:
     df = sub.to_polars()
     if split_by and level is not None:
@@ -1115,7 +1112,7 @@ def build_corr_matrix_plot_step(
         display_density=display_density,
         rugs=rugs,
         bin_width_type=bin_width_type,
-        manual_bins=manual_bins,
+        manual_bins=manual_bins if manual_bins is not None else 30,
     )
     return {"chart": chart}
 
@@ -1129,7 +1126,7 @@ def _build_boxplot_impl(
     show_jitter: bool,
     label_outliers: bool,
     use_color_palette: bool,
-    color_palette: str,
+    color_palette: str | None,
     qtype: int,
     plot_width: int = 460,
     plot_height: int = 320,
@@ -1177,7 +1174,7 @@ def _build_boxplot_impl(
                 show_jitter=show_jitter,
                 label_outliers=label_outliers,
                 use_color_palette=use_color_palette,
-                color_palette=color_palette,
+                color_palette=color_palette or "colorblind",
                 qtype=qtype,
                 width=plot_width,
                 height=plot_height,
@@ -1202,7 +1199,7 @@ def _build_boxplot_impl(
             show_jitter=show_jitter,
             label_outliers=label_outliers,
             use_color_palette=use_color_palette,
-            color_palette=color_palette,
+            color_palette=color_palette or "colorblind",
             qtype=qtype,
             width=plot_width,
             height=plot_height,
@@ -1221,7 +1218,7 @@ def build_boxplot_summary_step(
     show_violin: bool,
     label_outliers: bool,
     use_color_palette: bool,
-    color_palette: str,
+    color_palette: str | None,
     qtype: int,
     plot_width: int = 460,
     plot_height: int = 320,
@@ -1266,7 +1263,7 @@ def build_boxplot_jitter_step(
     show_violin: bool,
     label_outliers: bool,
     use_color_palette: bool,
-    color_palette: str,
+    color_palette: str | None,
     qtype: int,
     plot_width: int = 460,
     plot_height: int = 320,
@@ -1450,12 +1447,12 @@ def build_scatter_plot_step(
     split_by: str,
     show_legend: bool,
     add_regression: bool,
-    regression_type: str,
+    regression_type: str | None,
     add_ci: bool,
-    ci_level: float,
+    ci_level: float | None,
     plot_above: str,
     plot_right: str,
-    color_palette: str = "colorblind",
+    color_palette: str | None = "colorblind",
 ) -> dict[str, Any]:
     df = _filter_valid_split(sub.to_polars(include_row_id=True), split_by)
     x_raw = df.get_column(v1).cast(pl.Float64, strict=False)
@@ -1485,12 +1482,12 @@ def build_scatter_plot_step(
         group_label=sub.display_name(split_by) if split_by else None,
         show_legend=show_legend,
         add_regression=add_regression,
-        regression_type=regression_type,
+        regression_type=regression_type or "linear",
         add_ci=add_ci,
-        ci_level=ci_level,
+        ci_level=ci_level if ci_level is not None else 0.95,
         plot_above=plot_above,
         plot_right=plot_right,
-        color_palette=color_palette,
+        color_palette=color_palette or "colorblind",
     )
     return {"chart": chart}
 
@@ -1533,7 +1530,7 @@ def build_pareto_plot_step(
     split_by: str,
     level: str | None,
     show_rule: bool,
-    rule_ci: float,
+    rule_ci: float | None,
     shift_line: bool,
     tilt_labels: bool,
     plot_width: int = 480,
@@ -1580,7 +1577,7 @@ def build_pareto_plot_step(
             cnts,
             variable_name=sub.display_name(var),
             show_rule=show_rule,
-            rule_ci=rule_ci,
+            rule_ci=rule_ci if rule_ci is not None else 0.80,
             shift_line=shift_line,
             tilt_labels=tilt_labels,
             width=plot_width,
@@ -1640,11 +1637,11 @@ def build_custom_freq_plot_step(
     split_by: str,
     level: str | None,
     separate_var: str,
-    scale_type: str,
-    hist_position: str,
-    cat_type: str,
+    scale_type: str | None,
+    hist_position: str | None,
+    cat_type: str | None,
     transparency: float,
-    color_palette: str = "colorblind",
+    color_palette: str | None = "colorblind",
 ) -> dict[str, Any]:
     df = sub.to_polars()
     global_levels = _ordered_levels_for_col(sub, var) if var_type != "scale" else None
@@ -1674,12 +1671,12 @@ def build_custom_freq_plot_step(
             separator=sep_vals,
             separator_name=sub.display_name(separate_var) if separate_var else "",
             sep_order=sep_order,
-            scale_type=scale_type,
-            hist_position=hist_position,
-            cat_type=cat_type,
+            scale_type=scale_type or "density",
+            hist_position=hist_position or "stack",
+            cat_type=cat_type or "count",
             transparency=transparency,
             level_order=global_levels,
-            color_palette=color_palette,
+            color_palette=color_palette or "colorblind",
         )
         return {"chart": chart}
     except ValueError as exc:
@@ -1697,7 +1694,7 @@ def build_heatmap_plot_step(
     level: str | None,
     stat: str,
     display_value: bool,
-    text_rel_size: float,
+    text_rel_size: float | None,
     aspect_ratio: float,
     show_legend: bool,
     color_palette: str = "colorblind",
@@ -1741,7 +1738,7 @@ def build_heatmap_plot_step(
             is_scale=(var_type == "scale"),
             stat=stat,
             display_value=display_value,
-            text_rel_size=text_rel_size,
+            text_rel_size=(text_rel_size if text_rel_size is not None else 1.0),
             aspect_ratio=aspect_ratio,
             show_legend=show_legend,
             color_palette=color_palette,
@@ -2101,6 +2098,18 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
         jasp.check_cancelled()
         proj_cols = [var, split_by] if split_by else [var]
         sub = data.select(proj_cols)
+        is_scale = vtype == "scale"
+        is_ord = vtype == "ordinal"
+        want_mean_ci_an = is_scale and opts.mean_ci and not want_boot_mean
+        want_sd_ci_an = is_scale and opts.sd_ci and not want_boot_sd
+        want_var_ci_an = is_scale and opts.variance_ci and not want_boot_var
+        want_q_any = (is_scale or is_ord) and (
+            opts.median
+            or opts.iqr
+            or opts.quartiles
+            or opts.quantiles_for_equal_groups
+            or opts.percentiles
+        )
         for lvl in split_levels:
             summary = compute_variable_summary(
                 sub,
@@ -2110,57 +2119,95 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                 lvl,
                 opts.valid,
                 opts.missing,
-                opts.mode,
-                opts.median,
-                opts.mean_arithmetic,
-                opts.se_mean,
-                opts.mean_geometric,
-                opts.mean_harmonic,
-                opts.mean_ci and not want_boot_mean,
-                opts.mean_ci_level,
-                opts.mean_ci_method,
-                opts.sd,
-                opts.sd_ci and not want_boot_sd,
-                opts.sd_ci_level,
-                opts.sd_ci_method,
-                opts.coefficient_of_variation,
-                opts.mad,
-                opts.mad_robust,
-                opts.iqr,
-                opts.variance,
-                opts.variance_ci and not want_boot_var,
-                opts.variance_ci_level,
-                opts.variance_ci_method,
-                opts.ci_bootstrap_samples,
-                opts.skewness,
-                opts.kurtosis,
-                opts.shapiro_wilk_test,
-                opts.range,
-                opts.minimum,
-                opts.maximum,
-                opts.quartiles,
-                opts.quantiles_for_equal_groups,
-                opts.quantiles_for_equal_groups_number,
-                opts.percentiles,
-                pct_tuple,
-                opts.quantiles_type,
-                opts.sum,
+                (opts.mode if not is_scale else False),
+                (opts.median if (is_scale or is_ord) else False),
+                (opts.mean_arithmetic if is_scale else False),
+                (opts.se_mean if is_scale else False),
+                (opts.mean_geometric if is_scale else False),
+                (opts.mean_harmonic if is_scale else False),
+                want_mean_ci_an,
+                (opts.mean_ci_level if want_mean_ci_an else None),
+                (opts.mean_ci_method if want_mean_ci_an else None),
+                (opts.sd if is_scale else False),
+                want_sd_ci_an,
+                (opts.sd_ci_level if want_sd_ci_an else None),
+                (opts.sd_ci_method if want_sd_ci_an else None),
+                (opts.coefficient_of_variation if is_scale else False),
+                (opts.mad if is_scale else False),
+                (opts.mad_robust if is_scale else False),
+                (opts.iqr if (is_scale or is_ord) else False),
+                (opts.variance if is_scale else False),
+                want_var_ci_an,
+                (opts.variance_ci_level if want_var_ci_an else None),
+                (opts.variance_ci_method if want_var_ci_an else None),
+                (opts.skewness if is_scale else False),
+                (opts.kurtosis if is_scale else False),
+                (opts.range if is_scale else False),
+                (opts.minimum if (is_scale or is_ord) else False),
+                (opts.maximum if (is_scale or is_ord) else False),
+                (opts.quartiles if (is_scale or is_ord) else False),
+                (opts.quantiles_for_equal_groups if (is_scale or is_ord) else False),
+                (
+                    opts.quantiles_for_equal_groups_number
+                    if ((is_scale or is_ord) and opts.quantiles_for_equal_groups)
+                    else None
+                ),
+                (opts.percentiles if (is_scale or is_ord) else False),
+                (pct_tuple if ((is_scale or is_ord) and opts.percentiles) else None),
+                (opts.quantiles_type if want_q_any else None),
+                (opts.sum if is_scale else False),
             )
-            if vtype == "scale" and needs_boot and bootstrap_allowed:
-                boot_vals = compute_bootstrap_cis(
-                    sub,
-                    var,
-                    split_by,
-                    lvl,
-                    want_boot_mean,
-                    opts.mean_ci_level,
-                    want_boot_sd,
-                    opts.sd_ci_level,
-                    want_boot_var,
-                    opts.variance_ci_level,
-                    opts.ci_bootstrap_samples,
+            extra_stats: dict[str, Any] = {}
+            extra_updates: dict[str, Any] = {}
+            if is_scale and opts.mode:
+                m_res = compute_continuous_mode_step(sub, var, split_by, lvl)
+                extra_stats["mode"] = m_res["mode"]
+                if m_res["multimodal"]:
+                    extra_updates["multimodal_footnote"] = True
+            if is_scale and opts.shapiro_wilk_test:
+                sw_res = compute_shapiro_wilk_step(sub, var, split_by, lvl)
+                extra_stats["shapiro_w"] = sw_res["shapiro_w"]
+                extra_stats["shapiro_p"] = sw_res["shapiro_p"]
+                if sw_res["identical"]:
+                    extra_updates["identical_footnote"] = True
+            if is_scale and needs_boot and bootstrap_allowed:
+                if want_boot_mean:
+                    lo, hi = compute_bootstrap_ci_stat(
+                        sub,
+                        var,
+                        split_by,
+                        lvl,
+                        "mean",
+                        opts.mean_ci_level,
+                        opts.ci_bootstrap_samples,
+                    )
+                    extra_stats["mean_ci_lb"], extra_stats["mean_ci_ub"] = lo, hi
+                if want_boot_sd:
+                    lo, hi = compute_bootstrap_ci_stat(
+                        sub,
+                        var,
+                        split_by,
+                        lvl,
+                        "sd",
+                        opts.sd_ci_level,
+                        opts.ci_bootstrap_samples,
+                    )
+                    extra_stats["sd_ci_lb"], extra_stats["sd_ci_ub"] = lo, hi
+                if want_boot_var:
+                    lo, hi = compute_bootstrap_ci_stat(
+                        sub,
+                        var,
+                        split_by,
+                        lvl,
+                        "var",
+                        opts.variance_ci_level,
+                        opts.ci_bootstrap_samples,
+                    )
+                    extra_stats["var_ci_lb"], extra_stats["var_ci_ub"] = lo, hi
+            if extra_stats or extra_updates:
+                summary = summary.model_copy(
+                    update={"stats": {**summary.stats, **extra_stats}, **extra_updates}
                 )
-                summary = summary.model_copy(update={"stats": {**summary.stats, **boot_vals}})
             summaries.append(summary)
     _emit_main_table(report, data, opts, summaries, stat_defs, n_missing_split=n_missing_split)
 
@@ -2362,10 +2409,14 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                     vtype,
                     split_by,
                     lvl,
-                    opts.dist_corr_density,
-                    opts.dist_corr_rug_marks,
-                    opts.dist_corr_bin_width_type,
-                    opts.dist_corr_manual_bins,
+                    (opts.dist_corr_density if vtype == "scale" else None),
+                    (opts.dist_corr_rug_marks if vtype == "scale" else None),
+                    (opts.dist_corr_bin_width_type if vtype == "scale" else None),
+                    (
+                        opts.dist_corr_manual_bins
+                        if (vtype == "scale" and opts.dist_corr_bin_width_type == "manual")
+                        else None
+                    ),
                     dist_w,
                     dist_h,
                 )
@@ -2407,7 +2458,11 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                     opts.dist_corr_density,
                     opts.dist_corr_rug_marks,
                     opts.dist_corr_bin_width_type,
-                    opts.dist_corr_manual_bins,
+                    (
+                        opts.dist_corr_manual_bins
+                        if opts.dist_corr_bin_width_type == "manual"
+                        else None
+                    ),
                 )
                 sz = min(840, max(320, 200 * len(scale_vars)))
                 report.plot(f"corr_mat_{l_idx}", p_title, out["chart"], width=sz, height=sz)
@@ -2430,7 +2485,7 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                         opts.box_plot_violin,
                         opts.box_plot_outlier_label,
                         opts.box_plot_color_palette,
-                        opts.color_palette,
+                        (opts.color_palette if opts.box_plot_color_palette else None),
                         opts.quantiles_type,
                         460,
                         320,
@@ -2459,7 +2514,7 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                     opts.box_plot_violin,
                     opts.box_plot_outlier_label,
                     opts.box_plot_color_palette,
-                    opts.color_palette,
+                    (opts.color_palette if opts.box_plot_color_palette else None),
                     opts.quantiles_type,
                     460,
                     320,
@@ -2568,14 +2623,26 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                         v1,
                         v2,
                         split_by,
-                        opts.scatter_plot_legend,
+                        (opts.scatter_plot_legend if split_by else False),
                         opts.scatter_plot_regression,
-                        opts.scatter_plot_regression_type,
-                        opts.scatter_plot_regression_ci,
-                        opts.scatter_plot_regression_ci_level,
+                        (
+                            opts.scatter_plot_regression_type
+                            if opts.scatter_plot_regression
+                            else None
+                        ),
+                        (
+                            opts.scatter_plot_regression_ci
+                            if opts.scatter_plot_regression
+                            else False
+                        ),
+                        (
+                            opts.scatter_plot_regression_ci_level
+                            if (opts.scatter_plot_regression and opts.scatter_plot_regression_ci)
+                            else None
+                        ),
                         opts.scatter_plot_above,
                         opts.scatter_plot_right,
-                        opts.color_palette,
+                        (opts.color_palette if split_by else None),
                     )
                     if "error" in out:
                         report.callout(f"scat_err_{pair_idx}", out["error"], level="warning", title=p_title)
@@ -2609,7 +2676,7 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                     split_by,
                     lvl,
                     opts.pareto_plot_rule,
-                    opts.pareto_plot_rule_ci,
+                    (opts.pareto_plot_rule_ci if opts.pareto_plot_rule else None),
                     opts.pareto_shift_accumulation_line,
                     opts.pareto_plot_tilt_x_axis_labels,
                     480,
@@ -2687,11 +2754,15 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                     split_by,
                     lvl,
                     sep_var,
-                    opts.density_plot_type,
-                    opts.custom_histogram_position,
-                    opts.density_plot_categorical_type,
+                    (opts.density_plot_type if vtype == "scale" else None),
+                    (
+                        opts.custom_histogram_position
+                        if (vtype == "scale" and opts.density_plot_type == "histogram")
+                        else None
+                    ),
+                    (opts.density_plot_categorical_type if vtype != "scale" else None),
                     opts.density_plot_transparency,
-                    opts.color_palette,
+                    (opts.color_palette if (sep_var or vtype != "scale") else None),
                 )
                 if "error" in out:
                     report.callout(f"freqplot_err_{v_idx}_{l_idx}", out["error"], level="warning", title=p_title)
@@ -2722,7 +2793,7 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                     lvl,
                     stat,
                     opts.heatmap_display_value,
-                    opts.heatmap_text_rel_size,
+                    (opts.heatmap_text_rel_size if opts.heatmap_display_value else None),
                     opts.heatmap_tile_ratio,
                     opts.heatmap_legend,
                     opts.color_palette,
