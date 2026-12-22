@@ -7,177 +7,23 @@ import math
 from typing import Any, Literal, Sequence
 
 import numpy as np
+from jasp_graphs import histogram_bin_edges
+from jasp_stats import (
+    QuantileType,
+    bw_nrd0,
+    ordinal_quantile,
+    ordinal_quantile_type,
+    r_quantile,
+    r_quantile_scalar,
+    shapiro_wilk,
+)
 from scipy import stats as sp_stats
 
-QuantileType = Literal[1, 2, 3, 4, 5, 6, 7, 8, 9]
 AssociationUse = Literal["everything", "complete.obs", "pairwise.complete.obs"]
 MeanCiMethod = Literal["oneSampleTTest", "normalModel", "bootstrap"]
 SpreadCiMethod = Literal["chiSquaredModel", "bootstrap"]
 
 _ORDINAL_SUPPORTED_QTYPES = frozenset({1, 3})
-
-
-def ordinal_quantile_type(qtype: int) -> int:
-    """Official `.ordinalQuantileType`: ordinal variables support only types 1 and 3 (else fallback to 3)."""
-    return 1 if int(qtype) == 1 else 3
-
-
-def r_quantile(
-    values: np.ndarray | Sequence[float],
-    probs: float | Sequence[float],
-    *,
-    qtype: int = 7,
-) -> np.ndarray:
-    """Compute sample quantiles matching R `stats::quantile(..., type=qtype)` for Hyndman & Fan types 1-9.
-
-    Drops NaN (keeping Inf/-Inf just like R `na.omit`) and always returns a 1-D `float64`
-    NumPy array of length `len(probs)` (or length 1 for scalar `probs`).
-    """
-    p_arr = np.atleast_1d(np.asarray(probs, dtype=np.float64))
-    arr = np.asarray(values, dtype=np.float64)
-    arr = arr[~np.isnan(arr)]
-    n = len(arr)
-    if n == 0:
-        return np.full(p_arr.shape, np.nan, dtype=np.float64)
-    if n == 1:
-        return np.full(p_arr.shape, float(arr[0]), dtype=np.float64)
-
-    x = np.sort(arr)
-    if float(x[0]) == float(x[-1]):
-        return np.full(p_arr.shape, float(x[0]), dtype=np.float64)
-    qt = int(qtype)
-    if qt < 1 or qt > 9:
-        raise ValueError(f"quantilesType must be in 1..9 (got {qtype})")
-
-    out = np.empty(len(p_arr), dtype=np.float64)
-    for idx, p in enumerate(p_arr.tolist()):
-        if not math.isfinite(p) or p < 0.0 or p > 1.0:
-            out[idx] = math.nan
-            continue
-        if p == 0.0:
-            out[idx] = float(x[0])
-            continue
-        if p == 1.0:
-            out[idx] = float(x[-1])
-            continue
-
-        if qt == 1:
-            # Inverse empirical CDF (m = 0): smallest k in 1..n with k/n >= p
-            nppm = n * p
-            j = int(math.floor(nppm))
-            # Match R fuzz = 4 * .Machine$double.eps
-            if abs(nppm - j) <= 4.0 * np.finfo(np.float64).eps * max(1.0, abs(nppm)):
-                k = max(1, min(n, j))
-            else:
-                k = max(1, min(n, j + 1))
-            out[idx] = float(x[k - 1])
-        elif qt == 2:
-            # Averaging at discontinuities (SAS)
-            nppm = n * p
-            j = int(math.floor(nppm))
-            eps = 4.0 * np.finfo(np.float64).eps * max(1.0, abs(nppm))
-            if abs(nppm - j) <= eps:
-                lo = max(1, min(n, j))
-                hi = max(1, min(n, j + 1))
-                x_lo, x_hi = float(x[lo - 1]), float(x[hi - 1])
-                if x_lo == x_hi:
-                    out[idx] = x_lo
-                else:
-                    with np.errstate(invalid="ignore"):
-                        out[idx] = 0.5 * (x_lo + x_hi)
-            else:
-                k = max(1, min(n, j + 1))
-                out[idx] = float(x[k - 1])
-        elif qt == 3:
-            # Nearest even order statistic (R type 3)
-            nppm = n * p - 0.5
-            j = int(math.floor(nppm))
-            eps = 4.0 * np.finfo(np.float64).eps * max(1.0, abs(nppm))
-            exact_tie = abs(nppm - j) <= eps
-            if exact_tie and (j % 2 == 0):
-                k = max(1, min(n, j))
-            else:
-                k = max(1, min(n, j + 1))
-            out[idx] = float(x[k - 1])
-        else:
-            # Continuous types 4-9: h = a + p * (n + 1 - a - b)
-            ab = {
-                4: (0.0, 1.0),
-                5: (0.5, 0.5),
-                6: (0.0, 0.0),
-                7: (1.0, 1.0),
-                8: (1.0 / 3.0, 1.0 / 3.0),
-                9: (3.0 / 8.0, 3.0 / 8.0),
-            }
-            a, b = ab[qt]
-            h = a + p * (n + 1.0 - a - b)
-            if h <= 1.0:
-                out[idx] = float(x[0])
-            elif h >= n:
-                out[idx] = float(x[-1])
-            else:
-                j = int(math.floor(h))
-                g = h - j
-                x_lo, x_hi = float(x[j - 1]), float(x[j])
-                if g == 0.0 or x_lo == x_hi:
-                    out[idx] = x_lo
-                elif g == 1.0:
-                    out[idx] = x_hi
-                else:
-                    with np.errstate(invalid="ignore"):
-                        out[idx] = (1.0 - g) * x_lo + g * x_hi
-    return out
-
-
-def r_quantile_scalar(values: np.ndarray | Sequence[float], p: float, *, qtype: int = 7) -> float:
-    return float(r_quantile(values, [p], qtype=qtype)[0])
-
-
-def ordinal_quantile(
-    ranks: np.ndarray,
-    levels: Sequence[str],
-    probs: Sequence[float],
-    *,
-    qtype: int = 7,
-) -> list[str | None]:
-    """Compute ordinal quantiles using type 1 or 3 (falling back to 3), mapping back to `levels`."""
-    if len(ranks) == 0 or len(levels) == 0:
-        return [None for _ in probs]
-    eff_type = ordinal_quantile_type(qtype)
-    qs = r_quantile(ranks.astype(np.float64), probs, qtype=eff_type)
-    out: list[str | None] = []
-    for q in qs.tolist():
-        if not math.isfinite(q):
-            out.append(None)
-        else:
-            idx = max(0, min(len(levels) - 1, int(round(q)) - 1))
-            out.append(str(levels[idx]))
-    return out
-
-
-def bw_nrd0(values: np.ndarray) -> float:
-    """R `stats::bw.nrd0` Silverman rule-of-thumb Gaussian KDE bandwidth."""
-    arr = np.asarray(values, dtype=np.float64)
-    arr = arr[np.isfinite(arr)]
-    n = len(arr)
-    if n < 2:
-        return 1.0
-    if bool(np.all(arr == arr[0])) or float(np.ptp(arr)) == 0.0:
-        hi = 0.0
-        iqr_scale = 0.0
-    else:
-        hi = float(np.std(arr, ddof=1))
-        q75, q25 = r_quantile(arr, [0.75, 0.25], qtype=7).tolist()
-        iqr_scale = (q75 - q25) / 1.34
-    lo = min(hi, iqr_scale) if iqr_scale > 0.0 else hi
-    if lo <= 0.0:
-        if hi > 0.0:
-            lo = hi
-        elif abs(float(arr[0])) > 0.0:
-            lo = abs(float(arr[0]))
-        else:
-            lo = 1.0
-    return 0.9 * lo * (n ** (-0.2))
 
 
 def fft_gaussian_kde(
@@ -374,18 +220,6 @@ def mad_stats(values: np.ndarray) -> tuple[float, float]:
     return (raw_mad, 1.4826 * raw_mad)
 
 
-def shapiro_wilk(values: np.ndarray) -> tuple[float, float]:
-    """Shapiro-Wilk normality test matching R `stats::shapiro.test` domain (3 <= n <= 5000, non-constant)."""
-    arr = np.asarray(values, dtype=np.float64)
-    n = len(arr)
-    if n < 3 or n > 5000 or not bool(np.all(np.isfinite(arr))):
-        return (math.nan, math.nan)
-    if bool(np.all(arr == arr[0])) or float(np.ptp(arr)) == 0.0:
-        return (math.nan, math.nan)
-    res = sp_stats.shapiro(arr)
-    return (float(res.statistic), float(res.pvalue))
-
-
 def _bootstrap_seed(tag: str) -> int:
     digest = hashlib.blake2b(tag.encode("utf-8"), digest_size=8).digest()
     return int.from_bytes(digest, "little")
@@ -572,68 +406,6 @@ def association_matrix(
                 val = _pair_cov_or_cor(xi, xj, kind=kind, same_col=(i == j))
             mat[i, j] = mat[j, i] = val
     return mat
-
-
-def histogram_bin_edges(
-    values: np.ndarray,
-    *,
-    bin_width_type: str = "sturges",
-    manual_bins: int = 30,
-) -> tuple[np.ndarray, bool]:
-    """Compute histogram bin edges matching Official `.plotMarginal` (`sturges`, `scott`, `doane`, `fd`, `manual`).
-
-    Returns `(edges, capped_fd_footnote)`.
-    """
-    arr = np.asarray(values, dtype=np.float64)
-    arr = arr[np.isfinite(arr)]
-    n = len(arr)
-    if n == 0:
-        return (np.array([0.0, 1.0], dtype=np.float64), False)
-    lo, hi = float(arr.min()), float(arr.max())
-    if lo == hi:
-        pad = abs(lo) * 0.1 if lo != 0.0 else 0.5
-        return (np.array([lo - pad, hi + pad], dtype=np.float64), False)
-
-    capped = False
-    kind = str(bin_width_type).lower()
-    if kind == "manual":
-        k = max(3, min(10_000, int(round(manual_bins))))
-        edges = np.linspace(lo, hi, k + 1)
-        return (edges, False)
-    if kind == "sturges":
-        k = max(1, int(math.ceil(math.log2(n) + 1.0)))
-    elif kind == "scott":
-        sd = float(np.std(arr, ddof=1)) if n > 1 else 0.0
-        h = 3.5 * sd * (n ** (-1.0 / 3.0)) if sd > 0.0 else 0.0
-        k = max(1, int(math.ceil((hi - lo) / h))) if h > 0.0 else 1
-    elif kind == "fd":
-        q75, q25 = r_quantile(arr, [0.75, 0.25], qtype=7).tolist()
-        iqr = q75 - q25
-        h = 2.0 * iqr * (n ** (-1.0 / 3.0)) if iqr > 0.0 else 0.0
-        if h <= 0.0:
-            sd = float(np.std(arr, ddof=1)) if n > 1 else 0.0
-            h = 3.5 * sd * (n ** (-1.0 / 3.0)) if sd > 0.0 else 0.0
-        k = max(1, int(math.ceil((hi - lo) / h))) if h > 0.0 else 1
-        if k > 10_000:
-            k = 10_000
-            capped = True
-    elif kind == "doane":
-        if n <= 2:
-            k = 1
-        else:
-            sigma_g1 = math.sqrt((6.0 * (n - 2.0)) / ((n + 1.0) * (n + 3.0)))
-            sd = float(np.std(arr, ddof=1))
-            if sd > 0.0:
-                g1 = abs(float(np.mean(((arr - float(np.mean(arr))) / sd) ** 3)))
-            else:
-                g1 = 0.0
-            k = max(1, int(math.ceil(1.0 + math.log2(n) + math.log2(1.0 + g1 / sigma_g1))))
-    else:
-        k = max(1, int(math.ceil(math.log2(n) + 1.0)))
-
-    k = max(1, min(10_000, k))
-    edges = np.linspace(lo, hi, k + 1)
-    return (edges, capped)
 
 
 def stem_and_leaf(
