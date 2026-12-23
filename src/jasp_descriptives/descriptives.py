@@ -57,10 +57,7 @@ from .stats import (
 VarMeasureType = Literal["scale", "ordinal", "nominal"]
 
 
-def _unwrap_qml(val: Any) -> Any:
-    if isinstance(val, dict) and "value" in val and ("types" in val or "optionKey" in val):
-        return val["value"]
-    return val
+from ._common import unwrap_jasp_float, unwrap_qml as _unwrap_qml
 
 
 def _coerce_str_list(val: Any) -> list[str]:
@@ -287,7 +284,7 @@ class DescriptivesOptions(BaseModel):
     def _coerce_qml_envelope(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return data
-        out = dict(data)
+        out = unwrap_jasp_float(dict(data))
         raw_vars = out.get("variables")
         if (
             isinstance(raw_vars, dict)

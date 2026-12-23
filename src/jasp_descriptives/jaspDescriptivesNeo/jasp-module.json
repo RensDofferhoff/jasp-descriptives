@@ -11,8 +11,12 @@
   "maintainer": "JASP Team <info@jasp-stats.org>",
   "website": "jasp-stats.org",
   "license": "GPL (>= 2)",
-  "description": "Descriptive statistics, frequency tables, stem-and-leaf tables, association matrices, and interactive distribution, boxplot, scatter, Q-Q, Pareto, Likert, and heatmap plots powered by the NEO Python SDK and Vega-Lite.",
+  "description": "Descriptive statistics, raincloud plots, time series descriptives, flexplot exploration, and interactive multi-tab Plot Builder powered by the NEO Python SDK and Vega-Lite v6.",
   "analyses": [
-    "Descriptives"
+    "Descriptives",
+    "raincloudPlots",
+    "DescriptivesTimeSeries",
+    "flexplot",
+    "jaspPlotBuilder"
   ]
 }

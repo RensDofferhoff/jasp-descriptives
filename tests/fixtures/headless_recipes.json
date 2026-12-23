@@ -5,6 +5,42 @@
       "options": {
         "variables": ["contNormal", "contGamma", "facGender"]
       }
+    },
+    "raincloudPlots": {
+      "options": {
+        "dependentVariables": ["contNormal"],
+        "primaryFactor": "facGender",
+        "table": true
+      }
+    },
+    "DescriptivesTimeSeries": {
+      "options": {
+        "dependent": "contNormal",
+        "timeSeriesPlot": true,
+        "lagPlot": true,
+        "acf": true,
+        "pacf": true
+      }
+    },
+    "flexplot": {
+      "options": {
+        "dependent": "contNormal",
+        "variables": ["contcor1", "facGender"],
+        "confidence": true
+      }
+    },
+    "jaspPlotBuilder": {
+      "options": {
+        "PlotBuilderTab": [
+          {
+            "value": "Plot 1",
+            "variableXPlotBuilder": "facGender",
+            "variableYPlotBuilder": "contNormal",
+            "addBoxplot": true,
+            "addDataPoint": true
+          }
+        ]
+      }
     }
   }
 }
