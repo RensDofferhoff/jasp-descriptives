@@ -328,6 +328,162 @@ def test_raincloud_full_feature_matrix_horizontal_covariate_id_custom() -> None:
     assert len(_nodes_by_type(res_unready.document, "callout")) >= 1
 
 
+def test_tukey_boxplot_whiskers_never_invert_on_extreme_outliers() -> None:
+    """Regression test matching R `ggplot2::StatBoxplot` (`range(c(stats[2:4], y[!outliers]))`).
+
+    When every observation strictly above Q3 exceeds `Q3 + 1.5 * IQR` (or symmetrically every
+    observation below Q1 falls under `Q1 - 1.5 * IQR`), the whisker must clamp to Q3 (or Q1)
+    rather than inverting inside the IQR box (`ymax < Q3` or `ymin > Q1`).
+    """
+    from jasp_descriptives.raincloud_plots import _tukey_box_stats
+
+    # 1. Direct `_tukey_box_stats` checks: upper outliers, lower outliers, constant, single-point
+    upper_out = np.array([1.0, 2.0, 3.0, 100.0], dtype=np.float64)
+    # R quantile(type=7): q1=1.75, med=2.5, q3=27.25, IQR=25.5, hi_fence=65.5 -> 100.0 is outlier,
+    # max non-outlier is 3.0 < q3=27.25 -> ymax MUST clamp to q3=27.25.
+    ymin, q1, med, q3, ymax = _tukey_box_stats(upper_out)
+    assert (ymin, q1, med, q3, ymax) == pytest.approx((1.0, 1.75, 2.5, 27.25, 27.25), rel=1e-12)
+    assert ymin <= q1 <= med <= q3 <= ymax
+
+    upper_out_8 = np.array([10.0, 10.1, 10.2, 10.3, 10.4, 10.5, 100.0, 110.0], dtype=np.float64)
+    ymin8, q18, med8, q38, ymax8 = _tukey_box_stats(upper_out_8)
+    assert (ymin8, q18, med8, q38, ymax8) == pytest.approx((10.0, 10.175, 10.35, 32.875, 32.875), rel=1e-12)
+    assert ymin8 <= q18 <= med8 <= q38 <= ymax8
+
+    lower_out = np.array([-100.0, 1.0, 2.0, 3.0], dtype=np.float64)
+    # R quantile(type=7): q1=-24.25, med=1.5, q3=2.25, IQR=26.5, lo_fence=-64.0 -> -100.0 is outlier,
+    # min non-outlier is 1.0 > q1=-24.25 -> ymin MUST clamp to q1=-24.25.
+    ymin_l, q1_l, med_l, q3_l, ymax_l = _tukey_box_stats(lower_out)
+    assert (ymin_l, q1_l, med_l, q3_l, ymax_l) == pytest.approx((-24.25, -24.25, 1.5, 2.25, 3.0), rel=1e-12)
+    assert ymin_l <= q1_l <= med_l <= q3_l <= ymax_l
+
+    const_arr = np.array([5.0, 5.0, 5.0, 5.0], dtype=np.float64)
+    assert _tukey_box_stats(const_arr) == pytest.approx((5.0, 5.0, 5.0, 5.0, 5.0), rel=1e-12)
+
+    # 2. End-to-end `raincloud_plots` table & VL6 boxplot whisker rule parity
+    df_rc = pl.DataFrame(
+        {
+            "y": upper_out.tolist() + lower_out.tolist(),
+            "grp": pl.Series(
+                "grp",
+                ["UpperOut"] * len(upper_out) + ["LowerOut"] * len(lower_out),
+                dtype=pl.Enum(["UpperOut", "LowerOut"]),
+            ),
+        }
+    )
+    res_rc = jasp.testing.run(
+        raincloud_plots,
+        df_rc,
+        {
+            "dependentVariables": ["y"],
+            "primaryFactor": "grp",
+            "table": True,
+            "tableBoxStatistics": True,
+            "meanInterval": False,
+        },
+        record_stream=False,
+    )
+    tbl = _nodes_by_type(res_rc.document, "table")[0]
+    rows = {r["primaryFactor"]: r for r in tbl["rows"]}
+    assert rows["UpperOut"]["ymin"] == pytest.approx(1.0, rel=1e-12)
+    assert rows["UpperOut"]["upper"] == pytest.approx(27.25, rel=1e-12)
+    assert rows["UpperOut"]["ymax"] == pytest.approx(27.25, rel=1e-12)
+    assert rows["LowerOut"]["ymin"] == pytest.approx(-24.25, rel=1e-12)
+    assert rows["LowerOut"]["lower"] == pytest.approx(-24.25, rel=1e-12)
+    assert rows["LowerOut"]["ymax"] == pytest.approx(3.0, rel=1e-12)
+
+    # Every whisker rule segment in the VL6 spec must satisfy v_lo <= v_hi (no inverted stems)
+    rc_spec = _nodes_by_type(res_rc.document, "plot")[0]["spec"]
+    rc_whisker_rows = [
+        row
+        for ds in rc_spec.get("datasets", {}).values()
+        if isinstance(ds, list) and ds and isinstance(ds[0], dict) and "v_lo" in ds[0] and "v_hi" in ds[0]
+        for row in ds
+    ]
+    assert len(rc_whisker_rows) == 4
+    for wr in rc_whisker_rows:
+        assert wr["v_lo"] <= wr["v_hi"], f"Inverted raincloud whisker stem: {wr}"
+
+    # 3. End-to-end `jasp_plot_builder` boxplot whisker clamping (coef=1.5 AND coef=0.0 empty inliers)
+    res_pb = jasp.testing.run(
+        jasp_plot_builder,
+        df_rc,
+        {
+            "PlotBuilderTab": [
+                {
+                    "value": "BoxOutliers",
+                    "variableXPlotBuilder": "grp",
+                    "variableYPlotBuilder": "y",
+                    "addBoxplot": True,
+                    "outlierBoxplotPlotBuilder": True,
+                    "outlierCoefBoxplotPlotBuilder": 1.5,
+                }
+            ]
+        },
+        record_stream=False,
+    )
+    pb_spec = _nodes_by_type(res_pb.document, "plot")[0]["spec"]
+    pb_box_rows = [
+        row
+        for ds in pb_spec.get("datasets", {}).values()
+        if isinstance(ds, list) and ds and isinstance(ds[0], dict) and {"w_lo", "q1", "med", "q3", "w_hi"} <= set(ds[0])
+        for row in ds
+    ]
+    assert len(pb_box_rows) == 2
+    by_cx = {round(r["cx"]): r for r in pb_box_rows}
+    # cx=0 -> UpperOut, cx=1 -> LowerOut
+    assert by_cx[0]["w_lo"] == pytest.approx(1.0, rel=1e-12)
+    assert by_cx[0]["q3"] == pytest.approx(27.25, rel=1e-12)
+    assert by_cx[0]["w_hi"] == pytest.approx(27.25, rel=1e-12)
+    assert by_cx[1]["w_lo"] == pytest.approx(-24.25, rel=1e-12)
+    assert by_cx[1]["q1"] == pytest.approx(-24.25, rel=1e-12)
+    assert by_cx[1]["w_hi"] == pytest.approx(3.0, rel=1e-12)
+    for r in pb_box_rows:
+        assert r["w_lo"] <= r["q1"] <= r["med"] <= r["q3"] <= r["w_hi"]
+
+    pb_whisker_rows = [
+        row
+        for ds in pb_spec.get("datasets", {}).values()
+        if isinstance(ds, list) and ds and isinstance(ds[0], dict) and {"v0", "v1"} <= set(ds[0])
+        for row in ds
+    ]
+    assert len(pb_whisker_rows) == 4
+    for wr in pb_whisker_rows:
+        assert wr["v0"] <= wr["v1"], f"Inverted PlotBuilder whisker stem: {wr}"
+
+    # When coef=0.0 and no observation lies inside [q1, q3], fallback MUST be q1/q3 (NOT vals.min/max!)
+    df_two = pl.DataFrame({"y": [-100.0, 100.0], "grp": ["G", "G"]})
+    res_pb0 = jasp.testing.run(
+        jasp_plot_builder,
+        df_two,
+        {
+            "PlotBuilderTab": [
+                {
+                    "value": "BoxZeroCoef",
+                    "variableXPlotBuilder": "grp",
+                    "variableYPlotBuilder": "y",
+                    "addBoxplot": True,
+                    "outlierBoxplotPlotBuilder": True,
+                    "outlierCoefBoxplotPlotBuilder": 0.0,
+                }
+            ]
+        },
+        record_stream=False,
+    )
+    pb0_spec = _nodes_by_type(res_pb0.document, "plot")[0]["spec"]
+    pb0_box_rows = [
+        row
+        for ds in pb0_spec.get("datasets", {}).values()
+        if isinstance(ds, list) and ds and isinstance(ds[0], dict) and {"w_lo", "q1", "med", "q3", "w_hi"} <= set(ds[0])
+        for row in ds
+    ]
+    assert len(pb0_box_rows) == 1
+    assert pb0_box_rows[0]["w_lo"] == pytest.approx(-50.0, rel=1e-12)
+    assert pb0_box_rows[0]["q1"] == pytest.approx(-50.0, rel=1e-12)
+    assert pb0_box_rows[0]["q3"] == pytest.approx(50.0, rel=1e-12)
+    assert pb0_box_rows[0]["w_hi"] == pytest.approx(50.0, rel=1e-12)
+
+
 # ── Layer 1: DescriptivesTimeSeries Exact Parity & Edge Cases ────────────────
 
 

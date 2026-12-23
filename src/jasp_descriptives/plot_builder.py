@@ -1533,8 +1533,8 @@ def _render_single_panel(
                 coef = max(0.0, tab.outlierCoefBoxplotPlotBuilder)
                 lo_f, hi_f = q1 - coef * iqr, q3 + coef * iqr
                 inliers = vals[(vals >= lo_f) & (vals <= hi_f)]
-                w_lo = float(inliers.min()) if len(inliers) > 0 else float(vals.min())
-                w_hi = float(inliers.max()) if len(inliers) > 0 else float(vals.max())
+                w_lo = min(float(q1), float(inliers.min())) if len(inliers) > 0 else float(q1)
+                w_hi = max(float(q3), float(inliers.max())) if len(inliers) > 0 else float(q3)
                 cx = float(xv) + (_dodge_offset(cl, tab.dodgeBoxplotPlotBuilder) if cl is not None else 0.0)
                 cap_h = bw_half * max(0.2, min(1.0, tab.widthWhiskersPlotBuilder / max(0.1, tab.widthBoxplotPlotBuilder)))
                 rb: dict[str, Any] = {"cx": cx, "x_lo": cx - bw_half, "x_hi": cx + bw_half, "q1": q1, "med": med, "q3": q3, "w_lo": w_lo, "w_hi": w_hi}

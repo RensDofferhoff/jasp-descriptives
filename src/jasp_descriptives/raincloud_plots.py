@@ -282,8 +282,8 @@ def _tukey_box_stats(vals: np.ndarray) -> tuple[float, float, float, float, floa
     hi_fence = q3 + 1.5 * iqr
     in_lo = vals[vals >= lo_fence]
     in_hi = vals[vals <= hi_fence]
-    ymin = float(in_lo.min()) if len(in_lo) > 0 else float(vals.min())
-    ymax = float(in_hi.max()) if len(in_hi) > 0 else float(vals.max())
+    ymin = min(float(q1), float(in_lo.min())) if len(in_lo) > 0 else float(q1)
+    ymax = max(float(q3), float(in_hi.max())) if len(in_hi) > 0 else float(q3)
     return (ymin, float(q1), float(med), float(q3), ymax)
 
 
