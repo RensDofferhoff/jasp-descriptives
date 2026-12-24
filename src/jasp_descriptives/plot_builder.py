@@ -88,9 +88,9 @@ class PlotBuilderTabSpec(BaseModel):
     deleteNAListwise: bool = True
 
     # Non-RM variable assignments
-    variableXPlotBuilder: str = ""
-    variableYPlotBuilder: str = ""
-    variableColorPlotBuilder: str = ""
+    variableXPlotBuilder: str = jasp.Var(min_levels=2)
+    variableYPlotBuilder: str = jasp.Var()
+    variableColorPlotBuilder: str = jasp.Var(min_levels=2)
     columnsvariableSplitPlotBuilder: str = ""
     rowsvariableSplitPlotBuilder: str = ""
     gridVariablePlotBuilder: str = ""
@@ -101,8 +101,8 @@ class PlotBuilderTabSpec(BaseModel):
     # RM variable assignments
     repeatedMeasuresFactors: list[dict[str, Any]] = Field(default_factory=list)
     repeatedMeasuresCells: list[str] = Field(default_factory=list)
-    betweenSubjectFactors: list[str] = Field(default_factory=list)
-    covariates: list[str] = Field(default_factory=list)
+    betweenSubjectFactors: list[str] = jasp.Vars(min_levels=2)
+    covariates: list[str] = jasp.Vars(min_numeric_levels=2)
     xVarRM: str = ""
     groupVarRM: str = ""
     colSplitRM: str = ""

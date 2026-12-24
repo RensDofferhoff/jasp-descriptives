@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import polars as pl
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -1299,5 +1300,47 @@ def test_desc_py_p1_1_transposed_mixed_table_preserves_float_precision() -> None
 
     # Nominal row still reports string category mode
     assert cat_row["mode"] == "Apple"
+
+
+def test_descriptives_declarative_column_constraints() -> None:
+    """Declarative splitBy constraints accept filtered Enum with 2 observed levels and reject 1 or >256 levels."""
+    enum5 = pl.Enum(["S1", "S2", "S3", "S4", "S5"])
+    df_ok = pl.DataFrame(
+        {
+            "x": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "grp": pl.Series("grp", ["S2", "S2", "S2", "S4", "S4", "S4"], dtype=enum5),
+        }
+    )
+    res_ok = jasp.testing.run(
+        descriptives,
+        df_ok,
+        {"variables": ["x"], "splitBy": "grp"},
+        record_stream=False,
+    )
+    assert res_ok.document.status == "complete"
+
+    # 1 observed level -> OptionValidationError(option="splitBy", code="min_levels")
+    df_one = pl.DataFrame(
+        {
+            "x": [1.0, 2.0, 3.0],
+            "grp": pl.Series("grp", ["S2", "S2", "S2"], dtype=enum5),
+        }
+    )
+    with pytest.raises(jasp.OptionValidationError) as exc_min:
+        jasp.testing.run(descriptives, df_one, {"variables": ["x"], "splitBy": "grp"}, record_stream=False)
+    assert exc_min.value.errors[0].option == "splitBy"
+    assert exc_min.value.errors[0].code == "min_levels"
+
+    # 257 observed levels -> OptionValidationError(option="splitBy", code="max_levels")
+    df_many = pl.DataFrame(
+        {
+            "x": [float(i) for i in range(257)],
+            "grp": [f"G{i}" for i in range(257)],
+        }
+    )
+    with pytest.raises(jasp.OptionValidationError) as exc_max:
+        jasp.testing.run(descriptives, df_many, {"variables": ["x"], "splitBy": "grp"}, record_stream=False)
+    assert exc_max.value.errors[0].option == "splitBy"
+    assert exc_max.value.errors[0].code == "max_levels"
 
 

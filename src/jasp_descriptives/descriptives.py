@@ -123,9 +123,9 @@ class DescriptivesOptions(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
     # Input variables & split
-    variables: list[str] = Field(default_factory=list)
+    variables: list[str] = jasp.Vars()
     variables_types: list[str] = Field(default_factory=list, alias="variables.types")
-    split_by: str = Field(default="", alias="splitBy")
+    split_by: str = jasp.Var(alias="splitBy", min_levels=2, max_levels=256)
     transposed: bool = Field(default=False, alias="descriptivesTableTransposed")
     statistics_values_are_group_midpoints: bool = Field(default=False, alias="statisticsValuesAreGroupMidpoints")
 
@@ -252,8 +252,8 @@ class DescriptivesOptions(BaseModel):
     density_plot_transparency: float = Field(default=20.0, ge=0.0, le=100.0, alias="densityPlotTransparency")
 
     heatmap_plot: bool = Field(default=False, alias="heatmapPlot")
-    heatmap_horizontal_axis: str = Field(default="", alias="heatmapHorizontalAxis")
-    heatmap_vertical_axis: str = Field(default="", alias="heatmapVerticalAxis")
+    heatmap_horizontal_axis: str = jasp.Var(alias="heatmapHorizontalAxis", min_levels=2)
+    heatmap_vertical_axis: str = jasp.Var(alias="heatmapVerticalAxis", min_levels=2)
     heatmap_tile_ratio: float = Field(default=1.0, gt=0.0, alias="heatmapTileWidthHeightRatio")
     heatmap_display_value: bool = Field(default=False, alias="heatmapDisplayValue")
     heatmap_stat_continuous: Literal["mean", "median", "identity", "length"] = Field(

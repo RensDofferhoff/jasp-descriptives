@@ -45,11 +45,11 @@ class RaincloudPlotsOptions(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
     # Variables
-    dependent_variables: list[str] = Field(default_factory=list, alias="dependentVariables")
+    dependent_variables: list[str] = jasp.Vars(alias="dependentVariables", min_numeric_levels=2)
     dependent_variables_types: list[str] = Field(default_factory=list, alias="dependentVariables.types")
-    primary_factor: str = Field(default="", alias="primaryFactor")
+    primary_factor: str = jasp.Var(alias="primaryFactor", min_levels=2)
     primary_factor_types: list[str] = Field(default_factory=list, alias="primaryFactor.types")
-    secondary_factor: str = Field(default="", alias="secondaryFactor")
+    secondary_factor: str = jasp.Var(alias="secondaryFactor", min_levels=2)
     secondary_factor_types: list[str] = Field(default_factory=list, alias="secondaryFactor.types")
     covariate: str = Field(default="")
     covariate_types: list[str] = Field(default_factory=list, alias="covariate.types")
