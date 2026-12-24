@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
 from typing import Any, Literal, Sequence
 
 import numpy as np
 import polars as pl
-import pyarrow as pa
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 import jasp
@@ -393,22 +391,9 @@ def _ordered_levels(series: pl.Series) -> list[str]:
 
 
 def _ordered_levels_for_col(view: jasp.Dataset | jasp.DatasetView, col: str) -> list[str]:
-    """Extract canonical JASP factor level order from Arrow metadata/dictionary or Polars column."""
-    sub = view.select([col])
-    pa_tbl = sub.to_pyarrow()
-    field = pa_tbl.schema.field(col)
-    if field.metadata and b"jasp:levels" in field.metadata:
-        try:
-            raw_lvls = json.loads(field.metadata[b"jasp:levels"].decode("utf-8"))
-            if isinstance(raw_lvls, list):
-                return [str(lv) for lv in raw_lvls if lv is not None]
-        except (ValueError, UnicodeDecodeError):
-            pass
-    pa_col = pa_tbl.column(col).combine_chunks()
-    if pa.types.is_dictionary(pa_col.type):
-        return [str(v) for v in pa_col.dictionary.to_pylist() if v is not None]
-    series = sub.to_polars().get_column(col)
-    return _ordered_levels(series)
+    """Extract canonical JASP factor level order from a `jasp-table-v3` column."""
+    series = view.select([col]).to_polars().get_column(col)
+    return jasp.factor_levels(series, observed_only=False)
 
 
 def _filter_valid_split(df: pl.DataFrame, split_by: str) -> pl.DataFrame:

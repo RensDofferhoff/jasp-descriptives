@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import json
 import math
 import re
 from typing import Any, Sequence
@@ -11,7 +10,6 @@ from typing import Any, Sequence
 import altair as alt
 import numpy as np
 import polars as pl
-import pyarrow as pa
 from scipy import stats as sp_stats
 
 import jasp
@@ -230,37 +228,9 @@ def parse_csv_str_list(raw: Any) -> list[str]:
 
 
 def ordered_levels_for_col(view: jasp.Dataset | jasp.DatasetView, col: str) -> list[str]:
-    """Return canonical JASP factor level order (never alphabetically sorting Arrow Dictionary / Enum)."""
-    sub = view.select([col])
-    pa_tbl = sub.to_pyarrow()
-    field = pa_tbl.schema.field(col)
-    if field.metadata and b"jasp:levels" in field.metadata:
-        try:
-            raw_lvls = json.loads(field.metadata[b"jasp:levels"].decode("utf-8"))
-            if isinstance(raw_lvls, list):
-                return [str(lv) for lv in raw_lvls if lv is not None]
-        except (ValueError, UnicodeDecodeError):
-            pass
-    pa_col = pa_tbl.column(col).combine_chunks()
-    if pa.types.is_dictionary(pa_col.type):
-        return [str(v) for v in pa_col.dictionary.to_pylist() if v is not None]
-    series = sub.to_polars().get_column(col)
-    lvls = jasp.factor_levels(series)
-    if lvls:
-        return [str(v) for v in lvls]
-    clean = series.drop_nulls()
-    if clean.dtype.is_float():
-        clean = clean.filter(~clean.is_nan())
-    if clean.dtype.is_numeric():
-        return [str(v) for v in clean.unique().sort().to_list()]
-    # Preserve order of first appearance for plain strings/other types (matching Classic Plot Builder & JASP)
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for v in series_to_str_list(clean):
-        if v not in seen:
-            seen.add(v)
-            ordered.append(v)
-    return ordered
+    """Return canonical JASP factor level order (honoring `pl.Enum` manifest levels)."""
+    series = view.select([col]).to_polars().get_column(col)
+    return jasp.factor_levels(series, observed_only=False)
 
 
 _DURATION_TIME_UNIT_TO_US: dict[str, float] = {"ns": 1e-3, "us": 1.0, "ms": 1e3}

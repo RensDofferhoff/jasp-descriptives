@@ -24,26 +24,12 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
-import pyarrow as pa
-import pyarrow.ipc as pa_ipc
+import polars as pl
 import pytest
 
 import jasp
 import jasp.testing as jt
 from jasp_descriptives import MODULE
-
-
-def _d11(name: str) -> str:
-    return f"jasp_enc_hex_{name.encode('utf-8').hex()}_end"
-
-
-def _write_arrow(path: Path, fields: list[pa.Field], columns: list[pa.Array]) -> jasp.Dataset:
-    schema = pa.schema(fields)
-    table = pa.table(columns, schema=schema)
-    with pa.OSFile(str(path), "wb") as sink:
-        with pa_ipc.new_file(sink, schema) as writer:
-            writer.write_table(table)
-    return jasp.Dataset(path)
 
 
 def _walk_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -127,16 +113,6 @@ def _compile_vl6_node(specs: list[dict[str, Any]]) -> None:
 
 
 def _build_rich_dataset(tmp_path: Path) -> tuple[jasp.Dataset, dict[str, str]]:
-    toks = {
-        "date": _d11("Order Date"),
-        "dt": _d11("Event Timestamp"),
-        "tod": _d11("Clock Time"),
-        "dur": _d11("Lead Time"),
-        "eur": _d11("Revenue"),
-        "pct": _d11("Conversion Rate"),
-        "mm": _d11("Thickness"),
-        "flag": _d11("Expedited"),
-    }
     n = 16
     base_d = datetime.date(2026, 1, 1)
     base_dt = datetime.datetime(2026, 1, 1, 8, 0, tzinfo=datetime.timezone.utc)
@@ -149,73 +125,50 @@ def _build_rich_dataset(tmp_path: Path) -> tuple[jasp.Dataset, dict[str, str]]:
     mms = [10.0 + ((i * 5) % 9 - 4) * 0.08 for i in range(n)]
     flags = [bool(i % 2 == 0) for i in range(n)]
 
-    ds = _write_arrow(
-        tmp_path / "desc_rich.arrow",
-        [
-            pa.field(toks["date"], pa.date32(), metadata={b"jasp:measure": b"scale", b"jasp:display_name": b"Order Date"}),
-            pa.field(
-                toks["dt"],
-                pa.timestamp("us", tz="UTC"),
-                metadata={
-                    b"jasp:measure": b"scale",
-                    b"jasp:display_name": b"Event Timestamp",
-                    b"jasp:timezone": b"UTC",
-                },
-            ),
-            pa.field(toks["tod"], pa.time64("ns"), metadata={b"jasp:measure": b"scale", b"jasp:display_name": b"Clock Time"}),
-            pa.field(
-                toks["dur"],
-                pa.duration("us"),
-                metadata={
-                    b"jasp:measure": b"scale",
-                    b"jasp:display_name": b"Lead Time",
-                    b"jasp:duration_unit": b"min",
-                },
-            ),
-            pa.field(
-                toks["eur"],
-                pa.decimal128(38, 2),
-                metadata={
-                    b"jasp:measure": b"scale",
-                    b"jasp:display_name": b"Revenue",
-                    b"jasp:semantic": b"currency",
-                    b"jasp:currency_code": b"EUR",
-                    b"jasp:decimals": b"2",
-                },
-            ),
-            pa.field(
-                toks["pct"],
-                pa.float64(),
-                metadata={
-                    b"jasp:measure": b"scale",
-                    b"jasp:display_name": b"Conversion Rate",
-                    b"jasp:semantic": b"percent",
-                    b"jasp:decimals": b"1",
-                },
-            ),
-            pa.field(
-                toks["mm"],
-                pa.float64(),
-                metadata={
-                    b"jasp:measure": b"scale",
-                    b"jasp:display_name": b"Thickness",
-                    b"jasp:semantic": b"unit",
-                    b"jasp:unit_label": b"mm",
-                },
-            ),
-            pa.field(toks["flag"], pa.bool_(), metadata={b"jasp:measure": b"nominal", b"jasp:display_name": b"Expedited"}),
-        ],
-        [
-            pa.array(dates, type=pa.date32()),
-            pa.array(dts, type=pa.timestamp("us", tz="UTC")),
-            pa.array(tods, type=pa.time64("ns")),
-            pa.array(durs, type=pa.duration("us")),
-            pa.array(eurs, type=pa.decimal128(38, 2)),
-            pa.array(pcts, type=pa.float64()),
-            pa.array(mms, type=pa.float64()),
-            pa.array(flags, type=pa.bool_()),
-        ],
+    df = pl.DataFrame(
+        {
+            "Order Date": pl.Series("Order Date", dates, dtype=pl.Date),
+            "Event Timestamp": pl.Series("Event Timestamp", dts, dtype=pl.Datetime("us", "UTC")),
+            "Clock Time": pl.Series("Clock Time", tods, dtype=pl.Time),
+            "Lead Time": pl.Series("Lead Time", durs, dtype=pl.Duration("us")),
+            "Revenue": pl.Series("Revenue", eurs, dtype=pl.Decimal(38, 2)),
+            "Conversion Rate": pl.Series("Conversion Rate", pcts, dtype=pl.Float64),
+            "Thickness": pl.Series("Thickness", mms, dtype=pl.Float64),
+            "Expedited": pl.Series("Expedited", flags, dtype=pl.Boolean),
+        }
     )
+    ds, d2t = jt.make_encoded_dataset(
+        df,
+        tmp_path / "desc_rich_v3",
+        dataset_id="desc-rich",
+        column_types={
+            "Order Date": "scale",
+            "Event Timestamp": "scale",
+            "Clock Time": "scale",
+            "Lead Time": "scale",
+            "Revenue": "scale",
+            "Conversion Rate": "scale",
+            "Thickness": "scale",
+            "Expedited": "nominal",
+        },
+        column_formats={
+            "Event Timestamp": {"timezone": "UTC"},
+            "Lead Time": {"duration_unit": "min"},
+            "Revenue": {"semantic": "currency", "currency_code": "EUR", "decimals": 2},
+            "Conversion Rate": {"semantic": "percent", "decimals": 1},
+            "Thickness": {"semantic": "unit", "unit_label": "mm"},
+        },
+    )
+    toks = {
+        "date": d2t["Order Date"],
+        "dt": d2t["Event Timestamp"],
+        "tod": d2t["Clock Time"],
+        "dur": d2t["Lead Time"],
+        "eur": d2t["Revenue"],
+        "pct": d2t["Conversion Rate"],
+        "mm": d2t["Thickness"],
+        "flag": d2t["Expedited"],
+    }
     return ds, toks
 
 
@@ -297,16 +250,15 @@ def test_time_series_native_date_timestamp_currency_percent_and_duration(tmp_pat
     assert "Lead Time (min)" in json.dumps(dur_specs[0])
 
     # 4. Plain float64 dataset parity check (no temporal type, no formatSpec)
-    ds_plain = _write_arrow(
-        tmp_path / "ts_plain.arrow",
-        [
-            pa.field("t", pa.float64(), metadata={b"jasp:measure": b"scale"}),
-            pa.field("y", pa.float64(), metadata={b"jasp:measure": b"scale"}),
-        ],
-        [
-            pa.array([float(i + 1) for i in range(12)], type=pa.float64()),
-            pa.array([10.0 + i * 1.5 for i in range(12)], type=pa.float64()),
-        ],
+    ds_plain = jasp.Dataset.from_polars(
+        pl.DataFrame(
+            {
+                "t": pl.Series([float(i + 1) for i in range(12)], dtype=pl.Float64),
+                "y": pl.Series([10.0 + i * 1.5 for i in range(12)], dtype=pl.Float64),
+            }
+        ),
+        tmp_path / "ts_plain.json",
+        column_types={"t": "scale", "y": "scale"},
     )
     res_plain = jt.run(
         MODULE.analyses["DescriptivesTimeSeries"],
