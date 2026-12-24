@@ -25,9 +25,11 @@ from ._common import (
     coerce_single_str,
     coerce_str_list,
     discrete_color_scale,
+    epoch_seconds_to_iso_utc,
     extract_qml_types,
     fit_smoother_1d,
     is_numeric_column,
+    is_temporal_column,
     ordered_levels_for_col,
     parse_csv_str_list,
     parse_r_numeric_vec,
@@ -35,6 +37,9 @@ from ._common import (
     resolve_discrete_palette,
     safe_slug_id,
     sanitize_css_color,
+    series_to_epoch_seconds,
+    series_to_numeric_float,
+    series_to_str_list,
     strip_selection_params,
     unwrap_component_scalar,
     unwrap_jasp_float,
@@ -913,6 +918,16 @@ def _apply_label_map(values: list[str], level_order: list[str], renamer_rows: li
     return (new_vals, new_order)
 
 
+def _has_rich_axis_meta(meta: jasp.ColumnMeta | None) -> bool:
+    if meta is None:
+        return False
+    return bool(
+        meta.semantic in ("currency", "percent", "unit", "fixed", "scientific")
+        or meta.data_type in ("date", "datetime", "time", "duration")
+        or meta.decimals is not None
+    )
+
+
 def _render_single_panel(
     panel_df: pl.DataFrame,
     tab: PlotBuilderTabSpec,
@@ -942,6 +957,10 @@ def _render_single_panel(
     panel_height: int,
     allow_selection: bool,
     panel_facet_vals: dict[str, str],
+    x_meta: jasp.ColumnMeta | None = None,
+    y_meta: jasp.ColumnMeta | None = None,
+    x_is_temporal: bool = False,
+    y_is_temporal: bool = False,
 ) -> alt.Chart | alt.LayerChart:
     """Build all requested Plot Builder geometry layers for one panel (or the full unsplit chart)."""
     has_x = bool(x_var and x_var in panel_df.schema)
@@ -1016,27 +1035,45 @@ def _render_single_panel(
             legend=leg,
         )
 
-    # Axis configuration helpers (with custom limits, breaks, rotation, percentage format, flip)
+    # Axis configuration helpers (with custom limits, breaks, rotation, percentage format, semantic/temporal meta, flip)
     x_breaks = _parse_breaks(tab.breakFromX, tab.breakToX, tab.breakByX)
     y_breaks = _parse_breaks(tab.breakFromY, tab.breakToY, tab.breakByY)
     x_lim = _parse_limits(tab.limitFromX, tab.limitToX) or x_domain_num
     y_lim = _parse_limits(tab.limitFromY, tab.limitToY) or y_domain_num
 
-    def _axis_obj(title: str, *, is_num: bool, breaks: list[float] | None, rotate: bool, pct: bool, tick_labels: list[str] | None = None) -> alt.Axis:
-        kw: dict[str, Any] = {"title": title}
+    def _axis_obj_and_title(
+        title: str,
+        *,
+        is_num: bool,
+        is_temporal: bool = False,
+        meta: jasp.ColumnMeta | None = None,
+        breaks: list[float] | None,
+        rotate: bool,
+        pct: bool,
+        tick_labels: list[str] | None = None,
+    ) -> tuple[alt.Axis, str]:
+        kw: dict[str, Any] = {}
+        eff_title = title
+        if (is_num or is_temporal) and _has_rich_axis_meta(meta):
+            meta_kw = jg.vl_axis_format_for_meta(meta, title=title)
+            if "title" in meta_kw and meta_kw["title"]:
+                eff_title = str(meta_kw["title"])
+            kw.update(meta_kw)
+        kw["title"] = eff_title
         if rotate:
             kw["labelAngle"] = -45
-        if is_num:
+        if is_num and not is_temporal:
             if breaks:
                 kw["values"] = breaks
             if pct:
+                kw.pop("labelExpr", None)
                 kw["format"] = "%"
-        elif tick_labels is not None:
+        elif not is_temporal and tick_labels is not None:
             expr = " || ".join(f"(datum.value == {i} ? {json.dumps(lb)} : '')" for i, lb in enumerate(tick_labels))
             kw["values"] = list(range(len(tick_labels)))
             kw["labelExpr"] = expr
             kw["grid"] = False
-        return alt.Axis(**kw)
+        return (alt.Axis(**kw), eff_title)
 
     # Determine whether we are in univariate (histogram/density/count) or bivariate coordinate mode
     univariate_only = (has_x != has_y)
@@ -1046,6 +1083,8 @@ def _render_single_panel(
     if univariate_only:
         u_var = y_var if only_y_univar else x_var
         u_is_num = y_is_num if only_y_univar else x_is_num
+        u_is_temporal = y_is_temporal if only_y_univar else x_is_temporal
+        u_meta = y_meta if only_y_univar else x_meta
         u_title = y_title if only_y_univar else x_title
         u_levels = y_levels if only_y_univar else x_levels
         u_lim = y_lim if only_y_univar else x_lim
@@ -1056,18 +1095,33 @@ def _render_single_panel(
         layers_u: list[alt.Chart] = []
         active_any_u = False
 
-        if u_is_num:
+        if u_is_num or u_is_temporal:
             u_arr = panel_df.get_column("__u_num").to_numpy()
             if len(u_arr) > 0:
                 n_bins = max(2, min(200, int(round(tab.binsPlotBuilder))))
                 edges, _ = jg.histogram_bin_edges(u_arr, bin_width_type="manual", manual_bins=n_bins)
                 bw = float(edges[1] - edges[0]) if len(edges) > 1 else 1.0
-                val_axis = _axis_obj(u_title, is_num=True, breaks=u_breaks, rotate=u_rot, pct=tab.asPercentage)
-                val_scale = alt.Scale(domain=list(u_lim), zero=False) if u_lim else alt.Scale(zero=False)
+                val_axis, u_eff_title = _axis_obj_and_title(
+                    u_title,
+                    is_num=u_is_num,
+                    is_temporal=u_is_temporal,
+                    meta=u_meta,
+                    breaks=u_breaks,
+                    rotate=u_rot,
+                    pct=tab.asPercentage,
+                )
+                val_scale = (
+                    alt.Undefined
+                    if u_is_temporal
+                    else (alt.Scale(domain=list(u_lim), zero=False) if u_lim else alt.Scale(zero=False))
+                )
                 cnt_title = (
                     (tab.titleXPlotBuilder if only_y_univar else tab.titleYPlotBuilder)
                     or ("Scaled density" if (tab.addDensity and not tab.addHistogram and tab.densityOverlayMode == "scaled") else "Count")
                 )
+
+                def _u_fmt(v: float) -> Any:
+                    return epoch_seconds_to_iso_utc(v) if u_is_temporal else float(v)
 
                 want_hist = tab.addHistogram or (not tab.addDensity and not tab.addCountBar and not tab.addBarStack)
                 if want_hist:
@@ -1079,24 +1133,29 @@ def _render_single_panel(
                             ga = u_arr[np.array([c == cl for c in c_col], dtype=bool)]
                             cnts, _ = np.histogram(ga, bins=edges)
                             for bi in range(len(edges) - 1):
-                                h_rows.append({"b0": float(edges[bi]), "b1": float(edges[bi + 1]), "count": int(cnts[bi]), "__color": cl})
+                                h_rows.append({"b0": _u_fmt(float(edges[bi])), "b1": _u_fmt(float(edges[bi + 1])), "count": int(cnts[bi]), "__color": cl})
                     else:
                         cnts, _ = np.histogram(u_arr, bins=edges)
                         for bi in range(len(edges) - 1):
-                            h_rows.append({"b0": float(edges[bi]), "b1": float(edges[bi + 1]), "count": int(cnts[bi])})
+                            h_rows.append({"b0": _u_fmt(float(edges[bi])), "b1": _u_fmt(float(edges[bi + 1])), "count": int(cnts[bi])})
                     hdf = pl.DataFrame(h_rows)
                     stroke_h = "#222222" if tab.blackHistogramOutline else None
+                    u_vl_t = jg.vl_type_for_column(u_meta) if u_is_temporal else "quantitative"
+                    b_ch_kw: dict[str, Any] = {"type": u_vl_t, "axis": val_axis, "title": u_eff_title}
+                    if not u_is_temporal:
+                        b_ch_kw["bin"] = alt.Bin(binned=True)
+                        b_ch_kw["scale"] = val_scale
                     if horiz_u:
                         h_enc: dict[str, Any] = {
-                            "y": alt.Y("b0:Q", bin=alt.Bin(binned=True), axis=val_axis, scale=val_scale, title=u_title),
-                            "y2": "b1:Q",
+                            "y": alt.Y("b0", **b_ch_kw),
+                            "y2": "b1",
                             "x": alt.X("count:Q", title=cnt_title, stack=None),
                             "color": _color_enc(),
                         }
                     else:
                         h_enc = {
-                            "x": alt.X("b0:Q", bin=alt.Bin(binned=True), axis=val_axis, scale=val_scale, title=u_title),
-                            "x2": "b1:Q",
+                            "x": alt.X("b0", **b_ch_kw),
+                            "x2": "b1",
                             "y": alt.Y("count:Q", title=cnt_title, stack=None),
                             "color": _color_enc(),
                         }
@@ -1122,19 +1181,23 @@ def _render_single_panel(
                         else:
                             yv = dg * len(ga) * bw
                         for x_pt, y_pt in zip(xg.tolist(), yv.tolist()):
-                            r_d: dict[str, Any] = {"u": x_pt, "d": y_pt}
+                            r_d: dict[str, Any] = {"u": _u_fmt(x_pt), "d": y_pt}
                             if cl is not None:
                                 r_d["__color"] = cl
                             d_rows.append(r_d)
                     if d_rows:
                         ddf = pl.DataFrame(d_rows)
                         d_lw = max(0.5, tab.lineWidthDensity * 1.4)
+                        u_vl_t = jg.vl_type_for_column(u_meta) if u_is_temporal else "quantitative"
+                        d_ch_kw: dict[str, Any] = {"type": u_vl_t, "axis": val_axis, "title": u_eff_title}
+                        if not u_is_temporal:
+                            d_ch_kw["scale"] = val_scale
                         if horiz_u:
                             layers_u.append(
                                 alt.Chart(ddf)
                                 .mark_area(orient="horizontal", opacity=tab.alphaDensityPlotBuilder * 0.55, clip=True)
                                 .encode(
-                                    y=alt.Y("u:Q", axis=val_axis, scale=val_scale, title=u_title),
+                                    y=alt.Y("u", **d_ch_kw),
                                     x=alt.X("d:Q", title=cnt_title, stack=None),
                                     fill=_fill_enc(),
                                 )
@@ -1143,9 +1206,9 @@ def _render_single_panel(
                                 alt.Chart(ddf)
                                 .mark_line(strokeWidth=d_lw, clip=True)
                                 .encode(
-                                    y=alt.Y("u:Q", axis=val_axis, scale=val_scale, title=u_title),
+                                    y=alt.Y("u", **d_ch_kw),
                                     x=alt.X("d:Q", title=cnt_title),
-                                    order=alt.Order("u:Q"),
+                                    order=alt.Order("u", type=u_vl_t),
                                     color=_color_enc(force_black=tab.blackDensityOutline, show_leg=False),
                                 )
                             )
@@ -1154,7 +1217,7 @@ def _render_single_panel(
                                 alt.Chart(ddf)
                                 .mark_area(opacity=tab.alphaDensityPlotBuilder * 0.55, clip=True)
                                 .encode(
-                                    x=alt.X("u:Q", axis=val_axis, scale=val_scale, title=u_title),
+                                    x=alt.X("u", **d_ch_kw),
                                     y=alt.Y("d:Q", title=cnt_title, stack=None),
                                     fill=_fill_enc(),
                                 )
@@ -1163,7 +1226,7 @@ def _render_single_panel(
                                 alt.Chart(ddf)
                                 .mark_line(strokeWidth=d_lw, clip=True)
                                 .encode(
-                                    x=alt.X("u:Q", axis=val_axis, scale=val_scale, title=u_title),
+                                    x=alt.X("u", **d_ch_kw),
                                     y=alt.Y("d:Q", title=cnt_title),
                                     color=_color_enc(force_black=tab.blackDensityOutline, show_leg=False),
                                 )
@@ -1174,7 +1237,7 @@ def _render_single_panel(
             cnt_title = (tab.titleXPlotBuilder if only_y_univar else tab.titleYPlotBuilder) or (
                 "Proportion" if (tab.addBarStack and tab.propMode == "relative") else "Count"
             )
-            cat_axis = _axis_obj(u_title, is_num=False, breaks=None, rotate=u_rot, pct=False)
+            cat_axis, u_eff_title = _axis_obj_and_title(u_title, is_num=False, breaks=None, rotate=u_rot, pct=False)
 
             if tab.addBarStack and has_color and not color_is_num:
                 active_any_u = True
@@ -1282,54 +1345,112 @@ def _render_single_panel(
         return chart_u
 
     # ── Bivariate Mode (Both X and Y mapped) ─────────────────────────────────
-    # Use a unified numeric X coordinate (`x_pos`: continuous X values or 0..K-1 category indices)
-    # so jitter, dodging, boxplots, violins, errorbars, RM connecting lines, and p-value brackets
-    # compose cleanly on one exact shared axis!
+    # Use a unified numeric X coordinate (`x_pos`: continuous X values, epoch seconds for temporal,
+    # or 0..K-1 category indices) so jitter, dodging, boxplots, violins, errorbars, RM connecting
+    # lines, and p-value brackets compose cleanly on one exact shared axis!
     rng = np.random.default_rng(42)
+    x_is_cont = x_is_num or x_is_temporal
+    y_is_cont = y_is_num or y_is_temporal
 
-    if x_is_num:
+    if x_is_cont:
         x_num_raw = panel_df.get_column("__x_num").to_numpy()
-        x_axis_obj = _axis_obj(x_title, is_num=True, breaks=x_breaks, rotate=tab.rotateXLabel, pct=tab.asPercentage)
-        x_scale = alt.Scale(domain=list(x_lim), zero=False) if x_lim else alt.Scale(zero=False)
-        x_span = (x_lim[1] - x_lim[0]) if x_lim else (float(np.ptp(x_num_raw)) if len(x_num_raw) > 1 else 1.0)
+        x_axis_obj, x_eff_title = _axis_obj_and_title(
+            x_title,
+            is_num=x_is_num,
+            is_temporal=x_is_temporal,
+            meta=x_meta,
+            breaks=x_breaks,
+            rotate=tab.rotateXLabel,
+            pct=tab.asPercentage,
+        )
+        x_scale = (
+            alt.Undefined
+            if x_is_temporal
+            else (alt.Scale(domain=list(x_lim), zero=False) if x_lim else alt.Scale(zero=False))
+        )
+        x_span = (
+            (x_lim[1] - x_lim[0])
+            if (x_lim and not x_is_temporal)
+            else (float(np.ptp(x_num_raw)) if len(x_num_raw) > 1 else 1.0)
+        )
         if x_span <= 0.0:
             x_span = 1.0
     else:
         x_str_raw = panel_df.get_column("__x_str").to_list()
         x_to_idx = {lv: i for i, lv in enumerate(x_levels)}
         x_num_raw = np.array([float(x_to_idx.get(s, 0)) for s in x_str_raw], dtype=np.float64)
-        x_axis_obj = _axis_obj(x_title, is_num=False, breaks=None, rotate=tab.rotateXLabel, pct=False, tick_labels=x_levels)
+        x_axis_obj, x_eff_title = _axis_obj_and_title(
+            x_title, is_num=False, breaks=None, rotate=tab.rotateXLabel, pct=False, tick_labels=x_levels
+        )
         x_scale = alt.Scale(domain=[-0.5, max(0.5, len(x_levels) - 0.5)])
         x_span = 1.0
 
-    if y_is_num:
+    if y_is_cont:
         y_num_raw = panel_df.get_column("__y_num").to_numpy()
-        y_axis_obj = _axis_obj(y_title, is_num=True, breaks=y_breaks, rotate=tab.rotateYLabel, pct=tab.asPercentage)
-        y_scale = alt.Scale(domain=list(y_lim), zero=False) if y_lim else alt.Scale(zero=False)
-        y_span = (y_lim[1] - y_lim[0]) if y_lim else (float(np.ptp(y_num_raw)) if len(y_num_raw) > 1 else 1.0)
+        y_axis_obj, y_eff_title = _axis_obj_and_title(
+            y_title,
+            is_num=y_is_num,
+            is_temporal=y_is_temporal,
+            meta=y_meta,
+            breaks=y_breaks,
+            rotate=tab.rotateYLabel,
+            pct=tab.asPercentage,
+        )
+        y_scale = (
+            alt.Undefined
+            if y_is_temporal
+            else (alt.Scale(domain=list(y_lim), zero=False) if y_lim else alt.Scale(zero=False))
+        )
+        y_span = (
+            (y_lim[1] - y_lim[0])
+            if (y_lim and not y_is_temporal)
+            else (float(np.ptp(y_num_raw)) if len(y_num_raw) > 1 else 1.0)
+        )
         if y_span <= 0.0:
             y_span = 1.0
     else:
         y_str_raw = panel_df.get_column("__y_str").to_list()
         y_to_idx = {lv: i for i, lv in enumerate(y_levels)}
         y_num_raw = np.array([float(y_to_idx.get(s, 0)) for s in y_str_raw], dtype=np.float64)
-        y_axis_obj = _axis_obj(y_title, is_num=False, breaks=None, rotate=tab.rotateYLabel, pct=False, tick_labels=y_levels)
+        y_axis_obj, y_eff_title = _axis_obj_and_title(
+            y_title, is_num=False, breaks=None, rotate=tab.rotateYLabel, pct=False, tick_labels=y_levels
+        )
         y_scale = alt.Scale(domain=[-0.5, max(0.5, len(y_levels) - 0.5)])
         y_span = 1.0
 
+    x_vl_type = jg.vl_type_for_column(x_meta) if x_is_temporal else "quantitative"
+    y_vl_type = jg.vl_type_for_column(y_meta) if y_is_temporal else "quantitative"
+
+    def _x_val(v: float) -> Any:
+        return epoch_seconds_to_iso_utc(v) if x_is_temporal else float(v)
+
+    def _y_val(v: float) -> Any:
+        return epoch_seconds_to_iso_utc(v) if y_is_temporal else float(v)
+
+    def _strip_shorthand(f: str) -> str:
+        return f.split(":", 1)[0]
+
+    def _x_channel(field_s: str, *, as_y: bool = False) -> Any:
+        fname = _strip_shorthand(field_s)
+        kw_ch: dict[str, Any] = {"type": x_vl_type, "axis": x_axis_obj, "title": x_eff_title}
+        if x_scale is not alt.Undefined:
+            kw_ch["scale"] = x_scale
+        return alt.Y(fname, **kw_ch) if as_y else alt.X(fname, **kw_ch)
+
+    def _y_channel(field_s: str, *, as_x: bool = False) -> Any:
+        fname = _strip_shorthand(field_s)
+        kw_ch: dict[str, Any] = {"type": y_vl_type, "axis": y_axis_obj, "title": y_eff_title}
+        if y_scale is not alt.Undefined:
+            kw_ch["scale"] = y_scale
+        return alt.X(fname, **kw_ch) if as_x else alt.Y(fname, **kw_ch)
+
     def _xy_enc(xf: str, yf: str) -> dict[str, Any]:
         if flip:
-            return {
-                "x": alt.X(yf, axis=y_axis_obj, scale=y_scale, title=y_title),
-                "y": alt.Y(xf, axis=x_axis_obj, scale=x_scale, title=x_title),
-            }
-        return {
-            "x": alt.X(xf, axis=x_axis_obj, scale=x_scale, title=x_title),
-            "y": alt.Y(yf, axis=y_axis_obj, scale=y_scale, title=y_title),
-        }
+            return {"x": _y_channel(yf, as_x=True), "y": _x_channel(xf, as_y=True)}
+        return {"x": _x_channel(xf, as_y=False), "y": _y_channel(yf, as_x=False)}
 
     # Precompute discrete group dodging offsets for categorical X + discrete Color
-    use_dodge = (not x_is_num) and has_color and (not color_is_num) and len(color_levels) > 1
+    use_dodge = (not x_is_cont) and has_color and (not color_is_num) and len(color_levels) > 1
     n_c_lvls = max(1, len(color_levels))
     color_to_idx = {lv: i for i, lv in enumerate(color_levels)}
 
@@ -1344,11 +1465,11 @@ def _render_single_panel(
     rids_list = panel_df.get_column("__row_id").to_list()
 
     # Precompute jittered point coordinates once so `point`, `rm_lines`, and `point_labels` align identically!
-    jx_amp = (min(0.35, tab.jitterwPlotBuilder * 0.45) / n_c_lvls) if not x_is_num else (0.015 * tab.jitterwPlotBuilder * x_span)
-    jy_amp = (0.015 * tab.jitterhPlotBuilder * y_span) if y_is_num else min(0.25, tab.jitterhPlotBuilder * 0.3)
-    # In pure numeric scatter plots with default jitterw=0.3, apply gentle jitter only when non-zero; for categorical X apply jitter directly
-    jit_x = rng.uniform(-jx_amp, jx_amp, size=panel_df.height) if (tab.jitterwPlotBuilder > 0.0 and not x_is_num) else np.zeros(panel_df.height)
-    jit_y = rng.uniform(-jy_amp, jy_amp, size=panel_df.height) if (tab.jitterhPlotBuilder > 0.0 and not y_is_num) else np.zeros(panel_df.height)
+    jx_amp = (min(0.35, tab.jitterwPlotBuilder * 0.45) / n_c_lvls) if not x_is_cont else (0.015 * tab.jitterwPlotBuilder * x_span)
+    jy_amp = (0.015 * tab.jitterhPlotBuilder * y_span) if y_is_cont else min(0.25, tab.jitterhPlotBuilder * 0.3)
+    # In pure numeric/temporal scatter plots with default jitterw=0.3, apply jitter only to categorical axes
+    jit_x = rng.uniform(-jx_amp, jx_amp, size=panel_df.height) if (tab.jitterwPlotBuilder > 0.0 and not x_is_cont) else np.zeros(panel_df.height)
+    jit_y = rng.uniform(-jy_amp, jy_amp, size=panel_df.height) if (tab.jitterhPlotBuilder > 0.0 and not y_is_cont) else np.zeros(panel_df.height)
 
     pt_x_coords = np.array(
         [
@@ -1363,7 +1484,7 @@ def _render_single_panel(
     def _summary_groups(dodge_w: float) -> list[dict[str, Any]]:
         grp_keys: list[tuple[float, str, str | None]] = []
         buckets: dict[tuple[float, str, str | None], list[float]] = {}
-        x_iter = panel_df.get_column("__x_str").to_list() if not x_is_num else [str(v) for v in x_num_raw.tolist()]
+        x_iter = panel_df.get_column("__x_str").to_list() if not x_is_cont else [str(v) for v in x_num_raw.tolist()]
         for i in range(panel_df.height):
             xv_num = float(x_num_raw[i])
             xl = str(x_iter[i])
@@ -1391,15 +1512,16 @@ def _render_single_panel(
             ci95 = float(sp_stats.t.ppf(0.975, df=n - 1)) * se_v if n > 1 else 0.0
             pos_x = xv_num + (_dodge_offset(cl, dodge_w) if cl is not None else 0.0)
             row_s: dict[str, Any] = {
-                "x_pos": pos_x,
+                "x_pos": _x_val(pos_x),
+                "x_pos_num": pos_x,
                 "x_ord": xv_num,
                 "x_lbl": xl,
                 "count": float(n),
                 "sum": float(np.sum(arr)),
-                "mean": mu,
-                "median": med,
-                "min": float(np.min(arr)),
-                "max": float(np.max(arr)),
+                "mean": _y_val(mu) if y_is_temporal else mu,
+                "median": _y_val(med) if y_is_temporal else med,
+                "min": _y_val(float(np.min(arr))) if y_is_temporal else float(np.min(arr)),
+                "max": _y_val(float(np.max(arr))) if y_is_temporal else float(np.max(arr)),
                 "sd_lo": mu - sd_v,
                 "sd_hi": mu + sd_v,
                 "se_lo": mu - se_v,
@@ -1423,8 +1545,8 @@ def _render_single_panel(
         for i in range(panel_df.height):
             r_pt: dict[str, Any] = {
                 "_row_id": int(rids_list[i]),
-                "px": float(pt_x_coords[i]),
-                "py": float(pt_y_coords[i]),
+                "px": _x_val(float(pt_x_coords[i])),
+                "py": _y_val(float(pt_y_coords[i])),
                 "raw_y": float(y_num_raw[i]),
             }
             if has_color:
@@ -1447,13 +1569,17 @@ def _render_single_panel(
             mark_kw["stroke"] = "#FFFFFF"
             mark_kw["strokeWidth"] = 0.8
 
+        pt_tooltips: list[alt.Tooltip] = [alt.Tooltip("_row_id:Q", title="Row")]
+        if x_is_temporal:
+            pt_tooltips.append(jg.temporal_tooltip("px", title=x_eff_title, meta=x_meta))
+        if y_is_temporal:
+            pt_tooltips.append(jg.temporal_tooltip("py", title=y_eff_title, meta=y_meta))
+        else:
+            pt_tooltips.append(alt.Tooltip("raw_y:Q", format=".3f", title=y_eff_title))
         p_enc: dict[str, Any] = {
             **_xy_enc("px:Q", "py:Q"),
             "color": _color_enc(),
-            "tooltip": [
-                alt.Tooltip("_row_id:Q", title="Row"),
-                alt.Tooltip("raw_y:Q", format=".3f", title=y_title),
-            ],
+            "tooltip": pt_tooltips,
         }
         if has_color:
             p_enc["tooltip"].append(
@@ -1567,15 +1693,15 @@ def _render_single_panel(
             )
             box_layers: list[alt.Chart] = []
             if flip:
-                box_layers.append(alt.Chart(wdf).mark_rule(strokeWidth=lw_b, clip=True).encode(x=alt.X("v0:Q", axis=y_axis_obj, scale=y_scale, title=y_title), x2="v1:Q", y=alt.Y("cx:Q", axis=x_axis_obj, scale=x_scale, title=x_title), color=ol_col))
-                box_layers.append(alt.Chart(cdf).mark_rule(strokeWidth=lw_b, clip=True).encode(x=alt.X("v:Q", axis=y_axis_obj, scale=y_scale, title=y_title), y=alt.Y("x0:Q", axis=x_axis_obj, scale=x_scale, title=x_title), y2="x1:Q", color=ol_col))
-                box_layers.append(alt.Chart(bdf).mark_rect(opacity=tab.alphaBoxplotPlotBuilder, stroke="#222222" if tab.blackOutlineBoxplot else ("#FFFFFF" if tab.whiteOutlineBoxplot else None), strokeWidth=lw_b, clip=True).encode(x=alt.X("q1:Q", axis=y_axis_obj, scale=y_scale, title=y_title), x2="q3:Q", y=alt.Y("x_lo:Q", axis=x_axis_obj, scale=x_scale, title=x_title), y2="x_hi:Q", fill=_fill_enc()))
-                box_layers.append(alt.Chart(bdf).mark_rule(strokeWidth=lw_b + 0.8, clip=True).encode(x=alt.X("med:Q", axis=y_axis_obj, scale=y_scale, title=y_title), y=alt.Y("x_lo:Q", axis=x_axis_obj, scale=x_scale, title=x_title), y2="x_hi:Q", color=ol_col))
+                box_layers.append(alt.Chart(wdf).mark_rule(strokeWidth=lw_b, clip=True).encode(x=_y_channel("v0:Q", as_x=True), x2="v1:Q", y=_x_channel("cx:Q", as_y=True), color=ol_col))
+                box_layers.append(alt.Chart(cdf).mark_rule(strokeWidth=lw_b, clip=True).encode(x=_y_channel("v:Q", as_x=True), y=_x_channel("x0:Q", as_y=True), y2="x1:Q", color=ol_col))
+                box_layers.append(alt.Chart(bdf).mark_rect(opacity=tab.alphaBoxplotPlotBuilder, stroke="#222222" if tab.blackOutlineBoxplot else ("#FFFFFF" if tab.whiteOutlineBoxplot else None), strokeWidth=lw_b, clip=True).encode(x=_y_channel("q1:Q", as_x=True), x2="q3:Q", y=_x_channel("x_lo:Q", as_y=True), y2="x_hi:Q", fill=_fill_enc()))
+                box_layers.append(alt.Chart(bdf).mark_rule(strokeWidth=lw_b + 0.8, clip=True).encode(x=_y_channel("med:Q", as_x=True), y=_x_channel("x_lo:Q", as_y=True), y2="x_hi:Q", color=ol_col))
             else:
-                box_layers.append(alt.Chart(wdf).mark_rule(strokeWidth=lw_b, clip=True).encode(x=alt.X("cx:Q", axis=x_axis_obj, scale=x_scale, title=x_title), y=alt.Y("v0:Q", axis=y_axis_obj, scale=y_scale, title=y_title), y2="v1:Q", color=ol_col))
-                box_layers.append(alt.Chart(cdf).mark_rule(strokeWidth=lw_b, clip=True).encode(x=alt.X("x0:Q", axis=x_axis_obj, scale=x_scale, title=x_title), x2="x1:Q", y=alt.Y("v:Q", axis=y_axis_obj, scale=y_scale, title=y_title), color=ol_col))
-                box_layers.append(alt.Chart(bdf).mark_rect(opacity=tab.alphaBoxplotPlotBuilder, stroke="#222222" if tab.blackOutlineBoxplot else ("#FFFFFF" if tab.whiteOutlineBoxplot else None), strokeWidth=lw_b, clip=True).encode(x=alt.X("x_lo:Q", axis=x_axis_obj, scale=x_scale, title=x_title), x2="x_hi:Q", y=alt.Y("q1:Q", axis=y_axis_obj, scale=y_scale, title=y_title), y2="q3:Q", fill=_fill_enc()))
-                box_layers.append(alt.Chart(bdf).mark_rule(strokeWidth=lw_b + 0.8, clip=True).encode(x=alt.X("x_lo:Q", axis=x_axis_obj, scale=x_scale, title=x_title), x2="x_hi:Q", y=alt.Y("med:Q", axis=y_axis_obj, scale=y_scale, title=y_title), color=ol_col))
+                box_layers.append(alt.Chart(wdf).mark_rule(strokeWidth=lw_b, clip=True).encode(x=_x_channel("cx:Q", as_y=False), y=_y_channel("v0:Q", as_x=False), y2="v1:Q", color=ol_col))
+                box_layers.append(alt.Chart(cdf).mark_rule(strokeWidth=lw_b, clip=True).encode(x=_x_channel("x0:Q", as_y=False), x2="x1:Q", y=_y_channel("v:Q", as_x=False), color=ol_col))
+                box_layers.append(alt.Chart(bdf).mark_rect(opacity=tab.alphaBoxplotPlotBuilder, stroke="#222222" if tab.blackOutlineBoxplot else ("#FFFFFF" if tab.whiteOutlineBoxplot else None), strokeWidth=lw_b, clip=True).encode(x=_x_channel("x_lo:Q", as_y=False), x2="x_hi:Q", y=_y_channel("q1:Q", as_x=False), y2="q3:Q", fill=_fill_enc()))
+                box_layers.append(alt.Chart(bdf).mark_rule(strokeWidth=lw_b + 0.8, clip=True).encode(x=_x_channel("x_lo:Q", as_y=False), x2="x_hi:Q", y=_y_channel("med:Q", as_x=False), color=ol_col))
             if out_rows_g:
                 odf = pl.DataFrame(out_rows_g)
                 box_layers.append(alt.Chart(odf).mark_circle(size=max(16.0, tab.outlierSizeBoxplotPlotBuilder ** 2 * 24.0), clip=True).encode(**_xy_enc("cx:Q", "v:Q"), color=ol_col))
@@ -1631,8 +1757,8 @@ def _render_single_panel(
                     alt.Chart(vdf)
                     .mark_area(opacity=tab.alphaViolinPlotBuilder * 0.65, clip=True)
                     .encode(
-                        x=alt.X("y:Q", axis=y_axis_obj, scale=y_scale, title=y_title),
-                        y=alt.Y("x0:Q", axis=x_axis_obj, scale=x_scale, title=x_title),
+                        x=_y_channel("y:Q", as_x=True),
+                        y=_x_channel("x0:Q", as_y=True),
                         y2="x1:Q",
                         detail=alt.Detail("vid:N"),
                         fill=_fill_enc(),
@@ -1643,9 +1769,9 @@ def _render_single_panel(
                     alt.Chart(vdf)
                     .mark_area(orient="horizontal", opacity=tab.alphaViolinPlotBuilder * 0.65, clip=True)
                     .encode(
-                        x=alt.X("x0:Q", axis=x_axis_obj, scale=x_scale, title=x_title),
+                        x=_x_channel("x0:Q", as_y=False),
                         x2="x1:Q",
-                        y=alt.Y("y:Q", axis=y_axis_obj, scale=y_scale, title=y_title),
+                        y=_y_channel("y:Q", as_x=False),
                         detail=alt.Detail("vid:N"),
                         fill=_fill_enc(),
                     )
@@ -1653,9 +1779,9 @@ def _render_single_panel(
             if vq_rows_g:
                 qdf = pl.DataFrame(vq_rows_g)
                 if flip:
-                    v_layers.append(alt.Chart(qdf).mark_rule(color="#222222", strokeWidth=1.0, clip=True).encode(x=alt.X("y:Q", axis=y_axis_obj, scale=y_scale, title=y_title), y=alt.Y("x0:Q", axis=x_axis_obj, scale=x_scale, title=x_title), y2="x1:Q"))
+                    v_layers.append(alt.Chart(qdf).mark_rule(color="#222222", strokeWidth=1.0, clip=True).encode(x=_y_channel("y:Q", as_x=True), y=_x_channel("x0:Q", as_y=True), y2="x1:Q"))
                 else:
-                    v_layers.append(alt.Chart(qdf).mark_rule(color="#222222", strokeWidth=1.0, clip=True).encode(x=alt.X("x0:Q", axis=x_axis_obj, scale=x_scale, title=x_title), x2="x1:Q", y=alt.Y("y:Q", axis=y_axis_obj, scale=y_scale, title=y_title)))
+                    v_layers.append(alt.Chart(qdf).mark_rule(color="#222222", strokeWidth=1.0, clip=True).encode(x=_x_channel("x0:Q", as_y=False), x2="x1:Q", y=_y_channel("y:Q", as_x=False)))
             layer_builders["violin"] = v_layers
 
     # 5. Summary geometries (Count, Sum, Mean, Median: bar, dash, dot, line, area, value)
@@ -1699,13 +1825,18 @@ def _render_single_panel(
         if not s_rows:
             return
         sdf = pl.DataFrame(s_rows)
-        bw_h = max(0.05, min(0.4, 0.4 * w_bar / n_c_lvls))
+        if x_is_temporal:
+            xs_u = sorted({float(r["x_pos_num"]) for r in s_rows})
+            step_t = min((xs_u[j + 1] - xs_u[j] for j in range(len(xs_u) - 1)), default=86400.0)
+            bw_h = max(1.0, 0.35 * step_t * w_bar / n_c_lvls)
+        else:
+            bw_h = max(0.05, min(0.4, 0.4 * w_bar / n_c_lvls))
         if want_bar:
             b_data = [
                 {
                     **r,
-                    "x0": r["x_pos"] - bw_h,
-                    "x1": r["x_pos"] + bw_h,
+                    "x0": _x_val(float(r["x_pos_num"]) - bw_h),
+                    "x1": _x_val(float(r["x_pos_num"]) + bw_h),
                     "y0": 0.0,
                     "y1": r[field_name],
                 }
@@ -1717,10 +1848,10 @@ def _render_single_panel(
                     alt.Chart(bdf_s)
                     .mark_rect(opacity=a_bar, clip=True)
                     .encode(
-                        x=alt.X("y0:Q", axis=y_axis_obj, scale=y_scale, title=y_title),
+                        x=_y_channel("y0:Q", as_x=True),
                         x2="y1:Q",
-                        y=alt.Y("x0:Q", axis=x_axis_obj, scale=x_scale, title=x_title),
-                        y2="x1:Q",
+                        y=_x_channel("x0:Q", as_y=True),
+                        y2="x1",
                         fill=_fill_enc(),
                     )
                 ]
@@ -1729,9 +1860,9 @@ def _render_single_panel(
                     alt.Chart(bdf_s)
                     .mark_rect(opacity=a_bar, clip=True)
                     .encode(
-                        x=alt.X("x0:Q", axis=x_axis_obj, scale=x_scale, title=x_title),
-                        x2="x1:Q",
-                        y=alt.Y("y0:Q", axis=y_axis_obj, scale=y_scale, title=y_title),
+                        x=_x_channel("x0:Q", as_y=False),
+                        x2="x1",
+                        y=_y_channel("y0:Q", as_x=False),
                         y2="y1:Q",
                         fill=_fill_enc(),
                     )
@@ -1752,17 +1883,25 @@ def _render_single_panel(
                 alt.Chart(sdf).mark_line(strokeWidth=max(1.0, lw_line * 1.8), opacity=a_line, clip=True).encode(**l_enc)
             ]
         if want_dash:
-            dh = max(0.05, min(0.4, 0.35 * w_dash / n_c_lvls))
-            d_data = [{**r, "x0": r["x_pos"] - dh, "x1": r["x_pos"] + dh} for r in s_rows]
+            if x_is_temporal:
+                xs_u = sorted({float(r["x_pos_num"]) for r in s_rows})
+                step_t = min((xs_u[j + 1] - xs_u[j] for j in range(len(xs_u) - 1)), default=86400.0)
+                dh = max(1.0, 0.30 * step_t * w_dash / n_c_lvls)
+            else:
+                dh = max(0.05, min(0.4, 0.35 * w_dash / n_c_lvls))
+            d_data = [
+                {**r, "x0": _x_val(float(r["x_pos_num"]) - dh), "x1": _x_val(float(r["x_pos_num"]) + dh)}
+                for r in s_rows
+            ]
             ddf_s = pl.DataFrame(d_data)
             if flip:
                 layer_builders[f"{stat_key}_dash"] = [
                     alt.Chart(ddf_s)
                     .mark_rule(strokeWidth=max(1.5, lw_dash * 2.2), opacity=a_dash, clip=True)
                     .encode(
-                        x=alt.X(f"{field_name}:Q", axis=y_axis_obj, scale=y_scale, title=y_title),
-                        y=alt.Y("x0:Q", axis=x_axis_obj, scale=x_scale, title=x_title),
-                        y2="x1:Q",
+                        x=_y_channel(f"{field_name}:Q", as_x=True),
+                        y=_x_channel("x0:Q", as_y=True),
+                        y2="x1",
                         color=_color_enc(force_black=blk_dash),
                     )
                 ]
@@ -1771,9 +1910,9 @@ def _render_single_panel(
                     alt.Chart(ddf_s)
                     .mark_rule(strokeWidth=max(1.5, lw_dash * 2.2), opacity=a_dash, clip=True)
                     .encode(
-                        x=alt.X("x0:Q", axis=x_axis_obj, scale=x_scale, title=x_title),
-                        x2="x1:Q",
-                        y=alt.Y(f"{field_name}:Q", axis=y_axis_obj, scale=y_scale, title=y_title),
+                        x=_x_channel("x0:Q", as_y=False),
+                        x2="x1",
+                        y=_y_channel(f"{field_name}:Q", as_x=False),
                         color=_color_enc(force_black=blk_dash),
                     )
                 ]
@@ -1842,7 +1981,7 @@ def _render_single_panel(
             for r in s_rows_p:
                 tot = x_totals.get(r["x_ord"], 1.0) or 1.0
                 val_p = (r["sum"] / tot) if tab.propMode == "relative" else r["sum"]
-                p_rows.append({"x_pos": r["x_ord"], "__color": r["__color"], "val": val_p})
+                p_rows.append({"x_pos": _x_val(float(r["x_ord"])), "__color": r["__color"], "val": val_p})
             pdf_st = pl.DataFrame(p_rows)
             if tab.addBarStack:
                 layer_builders["barstack"] = [
@@ -1868,11 +2007,16 @@ def _render_single_panel(
             erows = _summary_groups(dodge_eb)
             if erows:
                 edf = pl.DataFrame(erows)
-                cap_h = max(0.03, min(0.25, 0.3 * w_eb / n_c_lvls))
+                if x_is_temporal:
+                    xs_u = sorted({float(r["x_pos_num"]) for r in erows})
+                    step_t = min((xs_u[j + 1] - xs_u[j] for j in range(len(xs_u) - 1)), default=86400.0)
+                    cap_h = max(1.0, 0.25 * step_t * w_eb / n_c_lvls)
+                else:
+                    cap_h = max(0.03, min(0.25, 0.3 * w_eb / n_c_lvls))
                 caps = []
                 for r in erows:
-                    c_lo = {"x0": r["x_pos"] - cap_h, "x1": r["x_pos"] + cap_h, "v": r[lo_f]}
-                    c_hi = {"x0": r["x_pos"] - cap_h, "x1": r["x_pos"] + cap_h, "v": r[hi_f]}
+                    c_lo = {"x0": _x_val(float(r["x_pos_num"]) - cap_h), "x1": _x_val(float(r["x_pos_num"]) + cap_h), "v": r[lo_f]}
+                    c_hi = {"x0": _x_val(float(r["x_pos_num"]) - cap_h), "x1": _x_val(float(r["x_pos_num"]) + cap_h), "v": r[hi_f]}
                     if "__color" in r:
                         c_lo["__color"] = c_hi["__color"] = r["__color"]
                     caps.extend([c_lo, c_hi])
@@ -1881,13 +2025,13 @@ def _render_single_panel(
                 lw_e = max(0.8, lw_eb * 1.5)
                 if flip:
                     layer_builders[key_eb] = [
-                        alt.Chart(edf).mark_rule(strokeWidth=lw_e, opacity=a_eb, clip=True).encode(x=alt.X(f"{lo_f}:Q", axis=y_axis_obj, scale=y_scale, title=y_title), x2=f"{hi_f}:Q", y=alt.Y("x_pos:Q", axis=x_axis_obj, scale=x_scale, title=x_title), color=col_e),
-                        alt.Chart(cdf_e).mark_rule(strokeWidth=lw_e, opacity=a_eb, clip=True).encode(x=alt.X("v:Q", axis=y_axis_obj, scale=y_scale, title=y_title), y=alt.Y("x0:Q", axis=x_axis_obj, scale=x_scale, title=x_title), y2="x1:Q", color=col_e),
+                        alt.Chart(edf).mark_rule(strokeWidth=lw_e, opacity=a_eb, clip=True).encode(x=_y_channel(f"{lo_f}:Q", as_x=True), x2=f"{hi_f}:Q", y=_x_channel("x_pos:Q", as_y=True), color=col_e),
+                        alt.Chart(cdf_e).mark_rule(strokeWidth=lw_e, opacity=a_eb, clip=True).encode(x=_y_channel("v:Q", as_x=True), y=_x_channel("x0:Q", as_y=True), y2="x1", color=col_e),
                     ]
                 else:
                     layer_builders[key_eb] = [
-                        alt.Chart(edf).mark_rule(strokeWidth=lw_e, opacity=a_eb, clip=True).encode(x=alt.X("x_pos:Q", axis=x_axis_obj, scale=x_scale, title=x_title), y=alt.Y(f"{lo_f}:Q", axis=y_axis_obj, scale=y_scale, title=y_title), y2=f"{hi_f}:Q", color=col_e),
-                        alt.Chart(cdf_e).mark_rule(strokeWidth=lw_e, opacity=a_eb, clip=True).encode(x=alt.X("x0:Q", axis=x_axis_obj, scale=x_scale, title=x_title), x2="x1:Q", y=alt.Y("v:Q", axis=y_axis_obj, scale=y_scale, title=y_title), color=col_e),
+                        alt.Chart(edf).mark_rule(strokeWidth=lw_e, opacity=a_eb, clip=True).encode(x=_x_channel("x_pos:Q", as_y=False), y=_y_channel(f"{lo_f}:Q", as_x=False), y2=f"{hi_f}:Q", color=col_e),
+                        alt.Chart(cdf_e).mark_rule(strokeWidth=lw_e, opacity=a_eb, clip=True).encode(x=_x_channel("x0:Q", as_y=False), x2="x1", y=_y_channel("v:Q", as_x=False), color=col_e),
                     ]
 
     for key_rb, enabled_rb, lo_f, hi_f, a_rb, blk_rb in (
@@ -1902,11 +2046,11 @@ def _render_single_panel(
                 rdf_b = pl.DataFrame(rrows)
                 if flip:
                     layer_builders[key_rb] = [
-                        alt.Chart(rdf_b).mark_area(orient="horizontal", opacity=a_rb, clip=True).encode(x=alt.X(f"{lo_f}:Q", axis=y_axis_obj, scale=y_scale, title=y_title), x2=f"{hi_f}:Q", y=alt.Y("x_pos:Q", axis=x_axis_obj, scale=x_scale, title=x_title), fill=_fill_enc(force_black=blk_rb, show_leg=False))
+                        alt.Chart(rdf_b).mark_area(orient="horizontal", opacity=a_rb, clip=True).encode(x=_y_channel(f"{lo_f}:Q", as_x=True), x2=f"{hi_f}:Q", y=_x_channel("x_pos:Q", as_y=True), fill=_fill_enc(force_black=blk_rb, show_leg=False))
                     ]
                 else:
                     layer_builders[key_rb] = [
-                        alt.Chart(rdf_b).mark_area(opacity=a_rb, clip=True).encode(x=alt.X("x_pos:Q", axis=x_axis_obj, scale=x_scale, title=x_title), y=alt.Y(f"{lo_f}:Q", axis=y_axis_obj, scale=y_scale, title=y_title), y2=f"{hi_f}:Q", fill=_fill_enc(force_black=blk_rb, show_leg=False))
+                        alt.Chart(rdf_b).mark_area(opacity=a_rb, clip=True).encode(x=_x_channel("x_pos:Q", as_y=False), y=_y_channel(f"{lo_f}:Q", as_x=False), y2=f"{hi_f}:Q", fill=_fill_enc(force_black=blk_rb, show_leg=False))
                     ]
 
     # 8. Curve fit (`lm` / `loess`)
@@ -1926,7 +2070,7 @@ def _render_single_panel(
                 continue
             xg, yh, clo, chi = fit
             for xv, yv, lv, hv in zip(xg.tolist(), yh.tolist(), clo.tolist(), chi.tolist()):
-                r_cf: dict[str, Any] = {"x": xv, "y": yv, "lo": lv, "hi": hv}
+                r_cf: dict[str, Any] = {"x": _x_val(xv), "y": yv, "lo": lv, "hi": hv}
                 if cl is not None:
                     r_cf["__color"] = cl
                 cf_rows.append(r_cf)
@@ -1935,9 +2079,9 @@ def _render_single_panel(
             cf_layers: list[alt.Chart] = []
             if tab.seCurveFit:
                 if flip:
-                    cf_layers.append(alt.Chart(cf_df).mark_area(orient="horizontal", opacity=max(0.05, tab.transparencyCurveFit), clip=True).encode(x=alt.X("lo:Q", axis=y_axis_obj, scale=y_scale, title=y_title), x2="hi:Q", y=alt.Y("x:Q", axis=x_axis_obj, scale=x_scale, title=x_title), fill=_fill_enc(force_black=tab.blackOutlineCurveFit, show_leg=False)))
+                    cf_layers.append(alt.Chart(cf_df).mark_area(orient="horizontal", opacity=max(0.05, tab.transparencyCurveFit), clip=True).encode(x=_y_channel("lo:Q", as_x=True), x2="hi:Q", y=_x_channel("x:Q", as_y=True), fill=_fill_enc(force_black=tab.blackOutlineCurveFit, show_leg=False)))
                 else:
-                    cf_layers.append(alt.Chart(cf_df).mark_area(opacity=max(0.05, tab.transparencyCurveFit), clip=True).encode(x=alt.X("x:Q", axis=x_axis_obj, scale=x_scale, title=x_title), y=alt.Y("lo:Q", axis=y_axis_obj, scale=y_scale, title=y_title), y2="hi:Q", fill=_fill_enc(force_black=tab.blackOutlineCurveFit, show_leg=False)))
+                    cf_layers.append(alt.Chart(cf_df).mark_area(opacity=max(0.05, tab.transparencyCurveFit), clip=True).encode(x=_x_channel("x:Q", as_y=False), y=_y_channel("lo:Q", as_x=False), y2="hi:Q", fill=_fill_enc(force_black=tab.blackOutlineCurveFit, show_leg=False)))
             cf_layers.append(
                 alt.Chart(cf_df)
                 .mark_line(strokeWidth=max(1.0, tab.linewidthCurveFit * 1.8), clip=True)
@@ -2019,7 +2163,7 @@ def _render_single_panel(
             lv = str(lbl_vals[i] or "").strip()
             if not lv:
                 continue
-            r_l: dict[str, Any] = {"px": float(pt_x_coords[i]), "py": float(pt_y_coords[i]), "lbl": lv}
+            r_l: dict[str, Any] = {"px": _x_val(float(pt_x_coords[i])), "py": _y_val(float(pt_y_coords[i])), "lbl": lv}
             if has_color:
                 r_l["__color"] = c_vals_list[i]
             l_rows.append(r_l)
@@ -2040,7 +2184,12 @@ def _render_single_panel(
 
     # Fallback if user assigned X & Y without ticking a geometry checkbox yet
     if not layers and panel_df.height > 0:
-        fallback_df = pl.DataFrame({"px": pt_x_coords.tolist(), "py": pt_y_coords.tolist()})
+        fallback_df = pl.DataFrame(
+            {
+                "px": [_x_val(float(v)) for v in pt_x_coords.tolist()],
+                "py": [_y_val(float(v)) for v in pt_y_coords.tolist()],
+            }
+        )
         layers.append(alt.Chart(fallback_df).mark_circle(size=36, opacity=0.6, clip=True).encode(**_xy_enc("px:Q", "py:Q")))
 
     # 12. Custom text annotations (`annotationPlotBuilder`)
@@ -2246,29 +2395,45 @@ def build_plot_builder_tab_step(
         return jasp.decode(col)
 
     def _levels_of(col: str) -> list[str]:
+        str_vals = series_to_str_list(df.get_column(col))
         if col in level_orders:
-            raw_set = set(df.get_column(col).cast(pl.String).to_list())
+            raw_set = set(str_vals)
             return [lv for lv in level_orders[col] if lv in raw_set]
         if col in sub.columns:
             ord_lvls = ordered_levels_for_col(sub, col)
-            raw_set = set(df.get_column(col).cast(pl.String).to_list())
+            raw_set = set(str_vals)
             present = [lv for lv in ord_lvls if lv in raw_set]
-            for v in df.get_column(col).cast(pl.String).to_list():
+            for v in str_vals:
                 if v not in present:
                     present.append(v)
             return present
         seen: list[str] = []
-        for v in df.get_column(col).cast(pl.String).to_list():
+        for v in str_vals:
             if v not in seen:
                 seen.append(v)
         return seen
+
+    def _meta_of(col: str) -> jasp.ColumnMeta | None:
+        if col and col != "Value" and col in sub.columns:
+            try:
+                return sub.column_meta(col)
+            except Exception:
+                return None
+        return None
 
     x_type_decl = tab.variableXPlotBuilder_types[0] if tab.variableXPlotBuilder_types else ""
     y_type_decl = tab.variableYPlotBuilder_types[0] if tab.variableYPlotBuilder_types else ""
     c_type_decl = tab.variableColorPlotBuilder_types[0] if tab.variableColorPlotBuilder_types else ""
 
-    x_is_num = bool(x_var and x_var in df.schema and is_numeric_column(df.get_column(x_var), x_type_decl))
-    y_is_num = bool(y_var and y_var in df.schema and (y_var == "Value" or is_numeric_column(df.get_column(y_var), y_type_decl)))
+    x_meta = _meta_of(x_var)
+    y_meta = _meta_of(y_var)
+    color_meta = _meta_of(color_var)
+    size_meta = _meta_of(size_var)
+
+    x_is_temporal = bool(x_var and x_var in df.schema and is_temporal_column(df.get_column(x_var), x_meta, x_type_decl))
+    y_is_temporal = bool(y_var and y_var in df.schema and y_var != "Value" and is_temporal_column(df.get_column(y_var), y_meta, y_type_decl))
+    x_is_num = False if x_is_temporal else bool(x_var and x_var in df.schema and is_numeric_column(df.get_column(x_var), x_type_decl))
+    y_is_num = False if y_is_temporal else bool(y_var and y_var in df.schema and (y_var == "Value" or is_numeric_column(df.get_column(y_var), y_type_decl)))
     color_is_num = bool(color_var and color_var in df.schema and is_numeric_column(df.get_column(color_var), c_type_decl))
 
     # Build standardized working columns `__x_num`/`__x_str`, `__y_num`/`__y_str`, `__color`, etc.
@@ -2279,24 +2444,28 @@ def build_plot_builder_tab_step(
     shape_levels: list[str] = []
 
     if x_var and x_var in df.schema:
-        if x_is_num:
-            extra_cols.append(df.get_column(x_var).cast(pl.Float64, strict=False).alias("__x_num"))
+        if x_is_temporal:
+            extra_cols.append(pl.Series("__x_num", series_to_epoch_seconds(df.get_column(x_var)), dtype=pl.Float64))
+        elif x_is_num:
+            extra_cols.append(series_to_numeric_float(df.get_column(x_var), x_meta, name="__x_num"))
         else:
             x_lvls_raw = _levels_of(x_var)
-            x_strs = [str(v) for v in df.get_column(x_var).cast(pl.String).to_list()]
+            x_strs = series_to_str_list(df.get_column(x_var))
             x_strs, x_levels = _apply_label_map(x_strs, x_lvls_raw, tab.xAxisLabelRenamer, "originalXLabel", "newXLabel")
             extra_cols.append(pl.Series("__x_str", x_strs))
     if y_var and y_var in df.schema:
-        if y_is_num:
-            extra_cols.append(df.get_column(y_var).cast(pl.Float64, strict=False).alias("__y_num"))
+        if y_is_temporal:
+            extra_cols.append(pl.Series("__y_num", series_to_epoch_seconds(df.get_column(y_var)), dtype=pl.Float64))
+        elif y_is_num:
+            extra_cols.append(series_to_numeric_float(df.get_column(y_var), y_meta, name="__y_num"))
         else:
             y_lvls_raw = _levels_of(y_var)
-            y_strs = [str(v) for v in df.get_column(y_var).cast(pl.String).to_list()]
+            y_strs = series_to_str_list(df.get_column(y_var))
             y_strs, y_levels = _apply_label_map(y_strs, y_lvls_raw, tab.yAxisLabelRenamer, "originalYLabel", "newYLabel")
             extra_cols.append(pl.Series("__y_str", y_strs))
 
     # Optional X/Y category sorting by mean/median
-    if tab.enableSort and not x_is_num and y_is_num and x_levels:
+    if tab.enableSort and not x_is_num and not x_is_temporal and y_is_num and x_levels:
         x_s_col = next(s for s in extra_cols if s.name == "__x_str").to_list()
         y_n_col = next(s for s in extra_cols if s.name == "__y_num").to_numpy()
         agg_fn = np.median if tab.aggregationFun == "median" else np.mean
@@ -2307,7 +2476,7 @@ def build_plot_builder_tab_step(
         }
         x_levels = sorted(x_levels, key=lambda lv: scores.get(lv, 0.0), reverse=(tab.sortXLabelsOrder == "Decreasing"))
 
-    if tab.enableSortY and not y_is_num and x_is_num and y_levels:
+    if tab.enableSortY and not y_is_num and not y_is_temporal and x_is_num and y_levels:
         y_s_col = next(s for s in extra_cols if s.name == "__y_str").to_list()
         x_n_col = next(s for s in extra_cols if s.name == "__x_num").to_numpy()
         agg_fn = np.median if tab.aggregationFunY == "median" else np.mean
@@ -2322,28 +2491,38 @@ def build_plot_builder_tab_step(
     if bool(x_var) != bool(y_var):
         u_col = y_var if (y_var and not x_var) else x_var
         u_is_num = y_is_num if (y_var and not x_var) else x_is_num
-        if u_is_num:
-            extra_cols.append(df.get_column(u_col).cast(pl.Float64, strict=False).alias("__u_num"))
+        u_is_temp = y_is_temporal if (y_var and not x_var) else x_is_temporal
+        u_meta = y_meta if (y_var and not x_var) else x_meta
+        if u_is_temp:
+            extra_cols.append(pl.Series("__u_num", series_to_epoch_seconds(df.get_column(u_col)), dtype=pl.Float64))
+        elif u_is_num:
+            extra_cols.append(series_to_numeric_float(df.get_column(u_col), u_meta, name="__u_num"))
         else:
             u_src = next(s for s in extra_cols if s.name in ("__x_str", "__y_str"))
             extra_cols.append(u_src.alias("__u_str"))
 
     if color_var and color_var in df.schema:
         if color_is_num:
-            extra_cols.append(df.get_column(color_var).cast(pl.Float64, strict=False).alias("__color"))
+            extra_cols.append(series_to_numeric_float(df.get_column(color_var), color_meta, name="__color"))
         else:
             c_lvls_raw = _levels_of(color_var)
-            c_strs = [str(v) for v in df.get_column(color_var).cast(pl.String).to_list()]
+            c_strs = series_to_str_list(df.get_column(color_var))
             c_strs, color_levels = _apply_label_map(c_strs, c_lvls_raw, tab.colorLabelRenamer, "originalColorLabel", "newColorLabel")
             extra_cols.append(pl.Series("__color", c_strs))
 
     if size_var and size_var in df.schema:
-        extra_cols.append(df.get_column(size_var).cast(pl.Float64, strict=False).alias("__size"))
+        extra_cols.append(series_to_numeric_float(df.get_column(size_var), size_meta, name="__size"))
     if shape_var and shape_var in df.schema:
         shape_levels = _levels_of(shape_var)
-        extra_cols.append(df.get_column(shape_var).cast(pl.String).alias("__shape"))
+        extra_cols.append(pl.Series("__shape", series_to_str_list(df.get_column(shape_var))))
     if label_var and label_var in df.schema:
-        extra_cols.append(df.get_column(label_var).cast(pl.String).alias("__label"))
+        extra_cols.append(pl.Series("__label", series_to_str_list(df.get_column(label_var))))
+    if cols_var and cols_var in df.schema:
+        extra_cols.append(pl.Series("__facet_col", series_to_str_list(df.get_column(cols_var))))
+    if rows_var and rows_var in df.schema:
+        extra_cols.append(pl.Series("__facet_row", series_to_str_list(df.get_column(rows_var))))
+    if grid_var and grid_var in df.schema:
+        extra_cols.append(pl.Series("__facet_grid", series_to_str_list(df.get_column(grid_var))))
 
     work_df = df.with_columns(extra_cols)
 
@@ -2392,7 +2571,7 @@ def build_plot_builder_tab_step(
 
         panels_g: list[alt.Chart | alt.LayerChart] = []
         for gl in g_levels:
-            p_df = work_df.filter(pl.col(grid_var).cast(pl.String) == gl)
+            p_df = work_df.filter(pl.col("__facet_grid") == gl)
             if p_df.height == 0:
                 continue
             panels_g.append(
@@ -2424,6 +2603,10 @@ def build_plot_builder_tab_step(
                     panel_height=ch,
                     allow_selection=False,
                     panel_facet_vals={"grid": gl},
+                    x_meta=x_meta,
+                    y_meta=y_meta,
+                    x_is_temporal=x_is_temporal,
+                    y_is_temporal=y_is_temporal,
                 )
             )
         rows_v = []
@@ -2458,9 +2641,9 @@ def build_plot_builder_tab_step(
             for cl in c_lvls:
                 p_df = work_df
                 if has_cols:
-                    p_df = p_df.filter(pl.col(cols_var).cast(pl.String) == cl)
+                    p_df = p_df.filter(pl.col("__facet_col") == cl)
                 if has_rows:
-                    p_df = p_df.filter(pl.col(rows_var).cast(pl.String) == rl)
+                    p_df = p_df.filter(pl.col("__facet_row") == rl)
                 t_parts = []
                 if has_cols:
                     t_parts.append(f"{c_hdr}: {cl}")
@@ -2503,6 +2686,10 @@ def build_plot_builder_tab_step(
                         panel_height=ch,
                         allow_selection=False,
                         panel_facet_vals={"col": cl if has_cols else "", "row": rl if has_rows else ""},
+                        x_meta=x_meta,
+                        y_meta=y_meta,
+                        x_is_temporal=x_is_temporal,
+                        y_is_temporal=y_is_temporal,
                     )
                 )
             vrows_s.append(alt.hconcat(*hcells_s, spacing=10) if len(hcells_s) > 1 else hcells_s[0])
@@ -2547,6 +2734,10 @@ def build_plot_builder_tab_step(
         panel_height=h_px,
         allow_selection=True,
         panel_facet_vals={},
+        x_meta=x_meta,
+        y_meta=y_meta,
+        x_is_temporal=x_is_temporal,
+        y_is_temporal=y_is_temporal,
     )
     return {
         "chart": chart_single,

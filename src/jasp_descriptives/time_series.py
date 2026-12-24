@@ -20,9 +20,11 @@ from ._common import (
     coerce_int,
     coerce_single_str,
     coerce_str_list,
+    column_meta_to_dict,
     extract_qml_types,
     fit_smoother_1d,
     normalize_ci_level,
+    series_to_numeric_float,
     unwrap_component_scalar,
     unwrap_jasp_float,
 )
@@ -207,8 +209,8 @@ def interpret_time_values(values: list[Any], dtype: pl.DataType | None = None) -
             return _fallback("invalid", bad, "missing")
         return {"t": epochs, "status": "date", "affected_rows": [], "reason": None, "date_conventions": []}
 
-    # Native numeric columns
-    if dtype is not None and (dtype.is_float() or dtype.is_integer()):
+    # Native numeric columns (including Decimal128)
+    if dtype is not None and (dtype.is_float() or dtype.is_integer() or isinstance(dtype, pl.Decimal)):
         nums: list[float] = []
         bad = []
         for idx, v in enumerate(values):
@@ -556,7 +558,8 @@ def prepare_time_series_step(
     if n == 0:
         return {"empty": True, "notes": [], "error": None}
 
-    y_series = df.get_column(dependent).cast(pl.Float64, strict=False)
+    dep_meta = sub.column_meta(dependent)
+    y_series = series_to_numeric_float(df.get_column(dependent), dep_meta)
     y_list = [math.nan if v is None else float(v) for v in y_series.to_list()]
     # 1-based original spreadsheet row IDs
     row_nums = [int(r) + 1 for r in df.get_column("__row_id").to_list()]
@@ -885,6 +888,35 @@ def compute_ts_descriptives_step(y_list: list[float]) -> dict[str, Any]:
     }
 
 
+def _semantic_axis_kwargs(meta: dict[str, Any] | None, title: str) -> tuple[dict[str, Any], str]:
+    """Return `(axis_kwargs_without_title, effective_title)` for rich semantic/duration columns."""
+    if not meta:
+        return ({}, title)
+    sem = meta.get("semantic")
+    dt_tag = meta.get("data_type")
+    if sem in ("currency", "percent", "unit", "fixed", "scientific") or dt_tag in ("duration", "time"):
+        ax = jg.vl_axis_format_for_meta(meta, title=title)
+        eff_title = str(ax.pop("title", None) or title)
+        return (ax, eff_title)
+    return ({}, title)
+
+
+def _tooltip_format_for_meta(meta: dict[str, Any] | None) -> str:
+    if not meta:
+        return ".3f"
+    sem = meta.get("semantic")
+    if sem == "percent":
+        dec = meta.get("decimals")
+        return f".{dec if isinstance(dec, int) and dec >= 0 else 1}%"
+    if sem == "currency":
+        dec = meta.get("decimals")
+        if isinstance(dec, int) and dec >= 0:
+            return f",.{dec}f"
+        cc = str(meta.get("currency_code") or "").upper()
+        return ",.0f" if cc in ("JPY", "KRW", "CLP", "ISK", "VND") else ",.2f"
+    return ".3f"
+
+
 @jasp.step(cache="auto")
 def build_ts_plot_step(
     y_list: list[float],
@@ -897,6 +929,8 @@ def build_ts_plot_step(
     distribution: Literal["density", "histogram", "none"],
     width: int = 620,
     height: int = 320,
+    time_meta: dict[str, Any] | None = None,
+    dep_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build theme-free Vega-Lite v6 Time Series Plot with optional right marginal distribution."""
     y_arr = np.asarray(y_list, dtype=np.float64)
@@ -923,8 +957,26 @@ def build_ts_plot_step(
     y_domain = [y_lo - y_pad, y_hi + y_pad]
     y_scale = alt.Scale(domain=y_domain, zero=False)
 
-    x_enc = alt.X("t:T", title=x_label) if is_date else alt.X("t:Q", title=x_label, scale=alt.Scale(zero=False))
-    y_enc = alt.Y("y:Q", title=y_label, scale=y_scale)
+    is_native_temporal = bool(
+        is_date and time_meta and jg.vl_type_for_column(time_meta) == "temporal"
+    )
+    if is_native_temporal:
+        x_enc = jg.temporal_x_encoding("t", title=x_label, meta=time_meta)
+        x_tt = jg.temporal_tooltip("t", title=x_label, meta=time_meta)
+    elif is_date:
+        x_enc = alt.X("t:T", title=x_label)
+        x_tt = alt.Tooltip("t:T", title=x_label)
+    else:
+        x_enc = alt.X("t:Q", title=x_label, scale=alt.Scale(zero=False))
+        x_tt = alt.Tooltip("t:Q", format=".3f", title=x_label)
+
+    y_ax_kw, y_eff_title = _semantic_axis_kwargs(dep_meta, y_label)
+    y_tt_fmt = _tooltip_format_for_meta(dep_meta)
+    y_enc = (
+        alt.Y("y:Q", title=y_eff_title, scale=y_scale, axis=alt.Axis(**y_ax_kw))
+        if y_ax_kw
+        else alt.Y("y:Q", title=y_eff_title, scale=y_scale)
+    )
 
     main_layers: list[alt.Chart] = []
     if plot_type in ("line", "both"):
@@ -937,8 +989,8 @@ def build_ts_plot_step(
         sel = alt.selection_point(name="jasp_select", fields=["_row_id"], toggle=True)
         tt = [
             alt.Tooltip("_row_id:Q", title="Row"),
-            alt.Tooltip("t:T", title=x_label) if is_date else alt.Tooltip("t:Q", format=".3f", title=x_label),
-            alt.Tooltip("y:Q", format=".3f", title=y_label),
+            x_tt,
+            alt.Tooltip("y:Q", format=y_tt_fmt, title=y_eff_title),
         ]
         main_layers.append(
             alt.Chart(df)
@@ -1029,6 +1081,7 @@ def build_lag_plot_step(
     ci_level: float,
     width: int = 440,
     height: int = 380,
+    dep_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build theme-free Vega-Lite v6 Lag Plot (`y_t` vs `y_{t - lag}`)."""
     n = len(y_list)
@@ -1056,23 +1109,35 @@ def build_lag_plot_step(
     pad = 0.05 * (hi - lo) if hi > lo else 1.0
     dom = [lo - pad, hi + pad]
 
-    x_title = f"{y_label} (t - {lag})"
-    y_title = f"{y_label} (t)"
+    ax_kw, base_y_title = _semantic_axis_kwargs(dep_meta, y_label)
+    tt_fmt = _tooltip_format_for_meta(dep_meta)
+    x_title = f"{base_y_title} (t - {lag})"
+    y_title = f"{base_y_title} (t)"
     x_scale = alt.Scale(domain=dom, zero=False)
     y_scale = alt.Scale(domain=dom, zero=False)
+    x_enc_lag = (
+        alt.X("x:Q", title=x_title, scale=x_scale, axis=alt.Axis(**ax_kw))
+        if ax_kw
+        else alt.X("x:Q", title=x_title, scale=x_scale)
+    )
+    y_enc_lag = (
+        alt.Y("y:Q", title=y_title, scale=y_scale, axis=alt.Axis(**ax_kw))
+        if ax_kw
+        else alt.Y("y:Q", title=y_title, scale=y_scale)
+    )
 
     sel = alt.selection_point(name="jasp_select", fields=["_row_id"], toggle=True)
     pts = (
         alt.Chart(df)
         .mark_circle(size=48, clip=True)
         .encode(
-            x=alt.X("x:Q", title=x_title, scale=x_scale),
-            y=alt.Y("y:Q", title=y_title, scale=y_scale),
+            x=x_enc_lag,
+            y=y_enc_lag,
             opacity=alt.when(sel).then(alt.value(0.85)).otherwise(alt.value(0.25)),
             tooltip=[
                 alt.Tooltip("_row_id:Q", title="Row"),
-                alt.Tooltip("x:Q", format=".3f", title=x_title),
-                alt.Tooltip("y:Q", format=".3f", title=y_title),
+                alt.Tooltip("x:Q", format=tt_fmt, title=x_title),
+                alt.Tooltip("y:Q", format=tt_fmt, title=y_title),
             ],
         )
         .add_params(sel)
@@ -1090,12 +1155,17 @@ def build_lag_plot_step(
             xg, yh, clo, chi = fit
             fit_df = pl.DataFrame({"x": xg.tolist(), "y": yh.tolist(), "lo": clo.tolist(), "hi": chi.tolist()})
             if add_ci:
+                y_lo_enc = (
+                    alt.Y("lo:Q", title=y_title, scale=y_scale, axis=alt.Axis(**ax_kw))
+                    if ax_kw
+                    else alt.Y("lo:Q", title=y_title, scale=y_scale)
+                )
                 ribbon = (
                     alt.Chart(fit_df)
                     .mark_area(opacity=0.2, clip=True)
                     .encode(
-                        x=alt.X("x:Q", title=x_title, scale=x_scale),
-                        y=alt.Y("lo:Q", title=y_title, scale=y_scale),
+                        x=x_enc_lag,
+                        y=y_lo_enc,
                         y2="hi:Q",
                     )
                 )
@@ -1104,8 +1174,8 @@ def build_lag_plot_step(
                 alt.Chart(fit_df)
                 .mark_line(strokeWidth=2.0, clip=True)
                 .encode(
-                    x=alt.X("x:Q", title=x_title, scale=x_scale),
-                    y=alt.Y("y:Q", title=y_title, scale=y_scale),
+                    x=x_enc_lag,
+                    y=y_enc_lag,
                 )
             )
             layers.append(line)
@@ -1333,6 +1403,29 @@ def descriptives_time_series(data: jasp.Dataset, opts: DescriptivesTimeSeriesOpt
     sub = data.select(proj_cols)
     dep_disp = data.display_name(opts.dependent)
     time_disp = data.display_name(opts.time) if opts.time else "t"
+    dep_meta_obj = data.column_meta(opts.dependent)
+    time_meta_obj = data.column_meta(opts.time) if opts.time else None
+    dep_meta_dict = (
+        column_meta_to_dict(dep_meta_obj)
+        if (
+            dep_meta_obj.semantic in ("currency", "percent", "unit", "fixed", "scientific")
+            or dep_meta_obj.data_type in ("duration", "time")
+        )
+        else None
+    )
+    time_meta_dict = (
+        column_meta_to_dict(time_meta_obj)
+        if (time_meta_obj is not None and time_meta_obj.data_type in ("date", "datetime"))
+        else None
+    )
+    dep_fmt_spec = (
+        jasp.ColumnFormatSpec.from_column_meta(dep_meta_obj)
+        if (
+            dep_meta_obj.semantic in ("currency", "percent", "unit")
+            or dep_meta_obj.data_type == "duration"
+        )
+        else None
+    )
 
     prep = prepare_time_series_step(
         sub,
@@ -1381,6 +1474,8 @@ def descriptives_time_series(data: jasp.Dataset, opts: DescriptivesTimeSeriesOpt
 
     # 1. Descriptive Statistics Table
     stats_out = compute_ts_descriptives_step(y_list)
+    _VALUE_SCALE_KEYS = frozenset({"mean", "sd", "range", "min", "max", "start", "end"})
+    _, dep_col_header = _semantic_axis_kwargs(dep_meta_dict, dep_disp)
     if not opts.descriptives_table_transposed:
         # Default: transposed (stats as rows, variable as column — matching Classic casesAcrossColumns=true)
         report.table(
@@ -1388,13 +1483,19 @@ def descriptives_time_series(data: jasp.Dataset, opts: DescriptivesTimeSeriesOpt
             "Descriptive Statistics",
             columns=[
                 jasp.TableColumn(key="stat", label="", type="string"),
-                jasp.TableColumn(key="val", label=dep_disp, type="number"),
+                jasp.TableColumn(key="val", label=dep_col_header, type="number"),
             ],
             rows=[{"stat": lbl, "val": stats_out[k]} for k, lbl, _ in _TS_STAT_DEFS],
         )
     else:
         cols_nt = [jasp.TableColumn(key="variable", label="", type="string")] + [
-            jasp.TableColumn(key=k, label=lbl, type=t) for k, lbl, t in _TS_STAT_DEFS
+            jasp.TableColumn(
+                key=k,
+                label=lbl,
+                type=t,
+                format_spec=(dep_fmt_spec if (dep_fmt_spec is not None and k in _VALUE_SCALE_KEYS) else None),
+            )
+            for k, lbl, t in _TS_STAT_DEFS
         ]
         row_nt: dict[str, Any] = {"variable": dep_disp}
         for k, _, _ in _TS_STAT_DEFS:
@@ -1414,6 +1515,8 @@ def descriptives_time_series(data: jasp.Dataset, opts: DescriptivesTimeSeriesOpt
             opts.time_series_plot_distribution,
             660,
             320,
+            time_meta_dict,
+            dep_meta_dict,
         )
         if "error" in ts_out:
             report.callout("ts_plot_err", ts_out["error"], level="warning", title="Time Series Plot")
@@ -1439,6 +1542,7 @@ def descriptives_time_series(data: jasp.Dataset, opts: DescriptivesTimeSeriesOpt
             opts.lag_plot_regression_ci_level if (opts.lag_plot_regression_line and opts.lag_plot_regression_ci) else 0.95,
             440,
             380,
+            dep_meta_dict,
         )
         if "error" in lag_out:
             report.callout("ts_lag_err", lag_out["error"], level="warning", title="Lag Plot")

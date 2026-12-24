@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import math
 import re
@@ -250,17 +251,136 @@ def ordered_levels_for_col(view: jasp.Dataset | jasp.DatasetView, col: str) -> l
     clean = series.drop_nulls()
     if clean.dtype.is_float():
         clean = clean.filter(~clean.is_nan())
-    if clean.dtype.is_float() or clean.dtype.is_integer():
+    if clean.dtype.is_numeric():
         return [str(v) for v in clean.unique().sort().to_list()]
-    # Preserve order of first appearance for plain strings (matching Classic Plot Builder & JASP)
+    # Preserve order of first appearance for plain strings/other types (matching Classic Plot Builder & JASP)
     seen: set[str] = set()
     ordered: list[str] = []
-    for v in clean.cast(pl.String).to_list():
-        sv = str(v)
-        if sv not in seen:
-            seen.add(sv)
-            ordered.append(sv)
+    for v in series_to_str_list(clean):
+        if v not in seen:
+            seen.add(v)
+            ordered.append(v)
     return ordered
+
+
+_DURATION_TIME_UNIT_TO_US: dict[str, float] = {"ns": 1e-3, "us": 1.0, "ms": 1e3}
+_DURATION_UNIT_DIVISORS: dict[str, float] = {
+    "ms": 1_000.0,
+    "s": 1_000_000.0,
+    "min": 60_000_000.0,
+    "h": 3_600_000_000.0,
+    "d": 86_400_000_000.0,
+}
+_UTC_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+
+
+def column_meta_to_dict(meta: jasp.ColumnMeta | None) -> dict[str, Any] | None:
+    """Serialize a `ColumnMeta` to a plain dict for CAS-safe step boundaries, or `None` if plain."""
+    if meta is None:
+        return None
+    has_rich = bool(
+        meta.semantic
+        or meta.currency_code
+        or meta.timezone
+        or meta.decimals is not None
+        or meta.duration_unit
+        or meta.unit_label
+        or meta.date_format
+        or meta.data_type in ("date", "datetime", "time", "duration", "decimal", "boolean")
+    )
+    if not has_rich:
+        return None
+    return {
+        "name": meta.name,
+        "display_name": meta.display_name,
+        "measure": meta.measure,
+        "data_type": meta.data_type,
+        "semantic": meta.semantic,
+        "currency_code": meta.currency_code,
+        "timezone": meta.timezone,
+        "decimals": meta.decimals,
+        "decimal_scale": meta.decimal_scale,
+        "duration_unit": meta.duration_unit,
+        "unit_label": meta.unit_label,
+        "date_format": meta.date_format,
+    }
+
+
+def is_temporal_column(
+    series: pl.Series,
+    meta: jasp.ColumnMeta | None = None,
+    declared_type: str = "",
+) -> bool:
+    """Return True when a column is a native Date or Datetime (and not forced nominal/ordinal)."""
+    dt_decl = declared_type.strip().lower()
+    if dt_decl in ("nominal", "ordinal"):
+        return False
+    if meta is not None and meta.data_type in ("date", "datetime"):
+        return True
+    return bool(series.dtype == pl.Date or isinstance(series.dtype, pl.Datetime))
+
+
+def series_to_str_list(series: pl.Series) -> list[str]:
+    """Safely convert any Polars Series (including `Duration`, `Date`, `Datetime`, `Boolean`) to strings."""
+    if isinstance(series.dtype, pl.Duration):
+        return ["" if v is None else str(v) for v in series.to_list()]
+    if series.dtype == pl.Date:
+        return ["" if v is None else v.isoformat() for v in series.to_list()]
+    if isinstance(series.dtype, pl.Datetime):
+        out: list[str] = []
+        for v in series.to_list():
+            if v is None:
+                out.append("")
+            elif isinstance(v, dt.datetime):
+                out.append(v.strftime("%Y-%m-%d %H:%M:%S") if v.second else v.strftime("%Y-%m-%d %H:%M"))
+            else:
+                out.append(str(v))
+        return out
+    return ["" if v is None else str(v) for v in series.cast(pl.String).to_list()]
+
+
+def series_to_numeric_float(
+    series: pl.Series,
+    meta: jasp.ColumnMeta | None = None,
+    *,
+    name: str | None = None,
+) -> pl.Series:
+    """Convert numeric, `Decimal`, `Duration` (scaled to `duration_unit` or seconds), or `Time` (seconds) to `Float64`."""
+    out_name = name if name is not None else series.name
+    if isinstance(series.dtype, pl.Duration):
+        tu = getattr(series.dtype, "time_unit", "us") or "us"
+        to_us = _DURATION_TIME_UNIT_TO_US.get(tu, 1.0)
+        du = meta.duration_unit if (meta is not None and meta.duration_unit in _DURATION_UNIT_DIVISORS) else "s"
+        divisor = _DURATION_UNIT_DIVISORS[du]
+        return (series.cast(pl.Int64).cast(pl.Float64) * (to_us / divisor)).alias(out_name)
+    if series.dtype == pl.Time:
+        # Polars Time stores nanoseconds since midnight -> seconds since midnight for Vega-Lite `vl_axis_format_for_meta`
+        return (series.cast(pl.Int64).cast(pl.Float64) / 1_000_000_000.0).alias(out_name)
+    return series.cast(pl.Float64, strict=False).alias(out_name)
+
+
+def series_to_epoch_seconds(series: pl.Series) -> list[float]:
+    """Convert a native `pl.Date` or `pl.Datetime` Series to UTC epoch seconds."""
+    out: list[float] = []
+    for v in series.to_list():
+        if v is None:
+            out.append(math.nan)
+        elif isinstance(v, dt.datetime):
+            v_utc = v.astimezone(dt.timezone.utc) if v.tzinfo else v.replace(tzinfo=dt.timezone.utc)
+            out.append((v_utc - _UTC_EPOCH).total_seconds())
+        elif isinstance(v, dt.date):
+            out.append((dt.datetime(v.year, v.month, v.day, tzinfo=dt.timezone.utc) - _UTC_EPOCH).total_seconds())
+        else:
+            out.append(math.nan)
+    return out
+
+
+def epoch_seconds_to_iso_utc(epoch_sec: float) -> str:
+    """Format UTC epoch seconds as an unambiguous RFC 3339 / ISO 8601 string for Vega-Lite temporal axes."""
+    d = _UTC_EPOCH + dt.timedelta(seconds=float(epoch_sec))
+    if d.microsecond:
+        return d.strftime("%Y-%m-%dT%H:%M:%S.") + f"{d.microsecond:06d}".rstrip("0") + "Z"
+    return d.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def safe_slug_id(prefix: str, text: str, idx: int) -> str:
@@ -272,12 +392,18 @@ def safe_slug_id(prefix: str, text: str, idx: int) -> str:
 
 def is_numeric_column(series: pl.Series, declared_type: str = "") -> bool:
     """Determine if a column should be treated as continuous/numeric vs categorical."""
-    dt = declared_type.strip().lower()
-    if dt == "scale":
-        return True
-    if dt in ("nominal", "ordinal"):
+    dt_decl = declared_type.strip().lower()
+    if dt_decl in ("nominal", "ordinal"):
         return False
-    return bool(series.dtype.is_float() or series.dtype.is_integer())
+    if series.dtype == pl.Date or isinstance(series.dtype, pl.Datetime):
+        return False
+    if dt_decl == "scale":
+        return True
+    return bool(
+        series.dtype.is_numeric()
+        or isinstance(series.dtype, pl.Duration)
+        or series.dtype == pl.Time
+    )
 
 
 # ── Unified Palettes (JASP + ggsci/Flexplot + tidyplots) ─────────────────────
