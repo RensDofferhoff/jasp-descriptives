@@ -24,7 +24,7 @@ Form
 			name:	"time"
 			label:	qsTr("Time")
 			allowedColumns: ["scale", "ordinal", "nominal"]
-			allowedDataTypes: ["date", "datetime", "number", "integer", "text"]
+			nativeTemporal: true
             singleVariable: true
 			info:	qsTr("Optional. Complete numeric values order observations from smallest to largest, regardless of gaps. Complete, unambiguous dates and times order observations chronologically. Use 'YYYY-MM-DD' for dates or 'YYYY-MM-DD HH:MM:SS' for dates with times; seconds can be omitted. All variables stay aligned, and spreadsheet row order is unchanged. Tied values retain spreadsheet row order. If any value is missing or cannot be interpreted, or dates are ambiguous, Time is ignored for the entire analysis and a warning is shown. Leave Time empty to use spreadsheet row order. Successive observations are modeled as equally spaced steps; no rows are added for gaps in Time.")
         }

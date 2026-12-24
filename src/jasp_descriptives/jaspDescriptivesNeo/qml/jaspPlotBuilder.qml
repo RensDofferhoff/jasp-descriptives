@@ -119,7 +119,7 @@ TabView {
 					title: qsTr("X-Axis Variable")
 					id: variableXPlotBuilder
 					allowedColumns: ["scale", "ordinal", "nominal"]
-					allowedDataTypes: ["date", "datetime", "time", "duration", "number", "currency", "percent", "boolean", "categorical", "text"]
+					nativeTemporal: true
 					minLevels: 2
 					singleVariable: true
 					info: qsTr("Select the variable for the X-Axis")
@@ -129,7 +129,7 @@ TabView {
 					name: "variableYPlotBuilder"
 					title: qsTr("Y-Axis Variable")
 					allowedColumns: ["scale", "ordinal", "nominal"]
-					allowedDataTypes: ["date", "datetime", "time", "duration", "number", "currency", "percent", "boolean", "categorical", "text"]
+					nativeTemporal: true
 					id: variableYPlotBuilder
 					singleVariable: true
 					info: qsTr("Select the variable for the Y-Axis")
@@ -140,7 +140,7 @@ TabView {
 					title: qsTr("Group Variable")
 					id: variableColorPlotBuilder
 					allowedColumns: ["scale", "ordinal", "nominal"]
-					allowedDataTypes: ["date", "datetime", "time", "duration", "number", "currency", "percent", "boolean", "categorical", "text"]
+					nativeTemporal: true
 					minLevels: 2
 					visible: !yesRM.checked
 					singleVariable: true
