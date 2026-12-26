@@ -630,24 +630,30 @@ def fit_smoother_1d(
         y_hat = Xg @ beta
         return (x_grid, y_hat, y_hat.copy(), y_hat.copy())
 
-    # Scale x to [-1, 1] for numerical stability in polynomial regression
+    # Scale x to [-1, 1] and y to O(1) for numerical stability in polynomial regression
     x_mid = 0.5 * (x_min + x_max)
     x_half = 0.5 * (x_max - x_min)
     xs = (x_arr - x_mid) / x_half
     xg = (x_grid - x_mid) / x_half
+    y_min, y_max = float(y_arr.min()), float(y_arr.max())
+    y_mid = 0.5 * (y_min + y_max)
+    y_scale = float(np.max(np.abs(y_arr - y_mid)))
+    ys = (y_arr - y_mid) / y_scale if (y_scale > 0.0 and math.isfinite(y_scale)) else np.zeros_like(y_arr)
     X = np.vander(xs, N=deg + 1, increasing=True)
     Xg = np.vander(xg, N=deg + 1, increasing=True)
-    beta, *_ = np.linalg.lstsq(X, y_arr, rcond=None)
-    y_hat = Xg @ beta
-    resid = y_arr - (X @ beta)
+    beta, *_ = np.linalg.lstsq(X, ys, rcond=None)
+    y_hat_s = Xg @ beta
+    resid = ys - (X @ beta)
     df_resid = max(1, n - (deg + 1))
     s2 = float(np.sum(resid * resid)) / df_resid
     try:
         xtx_inv = np.linalg.pinv(X.T @ X)
         var_pred = np.maximum(0.0, s2 * np.sum((Xg @ xtx_inv) * Xg, axis=1))
-        se_hat = np.sqrt(var_pred)
+        se_hat_s = np.sqrt(var_pred)
     except np.linalg.LinAlgError:
-        se_hat = np.zeros_like(y_hat)
+        se_hat_s = np.zeros_like(y_hat_s)
+    y_hat = y_mid + y_hat_s * y_scale
+    se_hat = se_hat_s * y_scale
     t_crit = float(sp_stats.t.ppf(0.5 + 0.5 * ci_level, df=df_resid))
     return (x_grid, y_hat, y_hat - t_crit * se_hat, y_hat + t_crit * se_hat)
 

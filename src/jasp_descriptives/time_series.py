@@ -28,7 +28,7 @@ from ._common import (
     unwrap_component_scalar,
     unwrap_jasp_float,
 )
-from .stats import fft_gaussian_kde
+from .stats import fft_gaussian_kde, safe_corrcoef_pair, safe_mean, safe_std, safe_var
 
 
 # ── Options Model (1:1 parity with DescriptivesTimeSeriesForm.qml) ───────────
@@ -481,14 +481,18 @@ def compute_sample_acf(y: np.ndarray, max_lag: int) -> tuple[np.ndarray, np.ndar
     arr = np.asarray(y, dtype=np.float64)
     n = len(arr)
     eff_lag = min(max(1, int(max_lag)), n - 1)
-    d = arr - float(np.mean(arr))
-    c0 = float(np.dot(d, d))
+    d = arr - safe_mean(arr)
+    scale = float(np.max(np.abs(d)))
+    if scale == 0.0 or not math.isfinite(scale):
+        return (np.arange(eff_lag + 1, dtype=np.int64), np.full(eff_lag + 1, np.nan))
+    ds = d / scale
+    c0 = float(np.dot(ds, ds))
     if c0 <= 0.0 or not math.isfinite(c0):
         return (np.arange(eff_lag + 1, dtype=np.int64), np.full(eff_lag + 1, np.nan))
     r = np.empty(eff_lag + 1, dtype=np.float64)
     r[0] = 1.0
     for k in range(1, eff_lag + 1):
-        r[k] = float(np.dot(d[: n - k], d[k:])) / c0
+        r[k] = float(np.dot(ds[: n - k], ds[k:])) / c0
     return (np.arange(eff_lag + 1, dtype=np.int64), r)
 
 
@@ -855,9 +859,9 @@ def compute_ts_descriptives_step(y_list: list[float]) -> dict[str, Any]:
     min_y = float(np.min(valid_arr))
     max_y = float(np.max(valid_arr))
     has_inf = bool(np.any(np.isinf(valid_arr)))
-    mean_y = float(np.mean(valid_arr)) if not has_inf else math.nan
-    sd_y = float(np.std(valid_arr, ddof=1)) if (n_valid >= 2 and not has_inf) else math.nan
-    var_y = float(np.var(valid_arr, ddof=1)) if (n_valid >= 2 and not has_inf) else math.nan
+    mean_y = safe_mean(valid_arr) if not has_inf else math.nan
+    sd_y = safe_std(valid_arr, ddof=1) if (n_valid >= 2 and not has_inf) else math.nan
+    var_y = safe_var(valid_arr, ddof=1) if (n_valid >= 2 and not has_inf) else math.nan
     range_y = float(max_y - min_y) if (math.isfinite(min_y) and math.isfinite(max_y)) else math.nan
     start_y = float(valid_arr[0])
     end_y = float(valid_arr[-1])
@@ -871,7 +875,7 @@ def compute_ts_descriptives_step(y_list: list[float]) -> dict[str, Any]:
         if int(np.sum(mask)) >= 2:
             yc, yp = y_curr[mask], y_prev[mask]
             if float(np.ptp(yc)) > 0.0 and float(np.ptp(yp)) > 0.0:
-                ar1 = float(np.corrcoef(yc, yp)[0, 1])
+                ar1 = safe_corrcoef_pair(yc, yp)
 
     return {
         "valid": int(n_valid),

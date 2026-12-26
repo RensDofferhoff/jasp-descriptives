@@ -44,7 +44,7 @@ from ._common import (
     unwrap_component_scalar,
     unwrap_jasp_float,
 )
-from .stats import fft_gaussian_kde
+from .stats import fft_gaussian_kde, safe_mean, safe_std
 
 
 # ── Helpers for Nested QML Wire Structures ───────────────────────────────────
@@ -775,10 +775,16 @@ def _compute_stat_ellipse(
         pts = mu[:, None] + r * unit
         return (pts[0], pts[1])
 
-    cov = np.cov(xv, yv, ddof=1)
-    if cov.shape != (2, 2) or not bool(np.all(np.isfinite(cov))):
+    dx = xv - mu[0]
+    dy = yv - mu[1]
+    sx = float(np.max(np.abs(dx)))
+    sy = float(np.max(np.abs(dy)))
+    if sx == 0.0 or sy == 0.0 or not (math.isfinite(sx) and math.isfinite(sy)):
         return None
-    eigvals, eigvecs = np.linalg.eigh(cov)
+    cov_s = np.cov(dx / sx, dy / sy, ddof=1)
+    if cov_s.shape != (2, 2) or not bool(np.all(np.isfinite(cov_s))):
+        return None
+    eigvals, eigvecs = np.linalg.eigh(cov_s)
     eigvals = np.maximum(eigvals, 0.0)
     if float(np.max(eigvals)) <= 0.0:
         return None
@@ -792,7 +798,8 @@ def _compute_stat_ellipse(
         radius = math.sqrt(2.0 * float(sp_stats.f.ppf(lvl, dfn, dfd)))
 
     transform = eigvecs @ np.diag(np.sqrt(eigvals))
-    pts = mu[:, None] + radius * (transform @ unit)
+    scaled_pts = radius * (transform @ unit)
+    pts = mu[:, None] + np.vstack([scaled_pts[0] * sx, scaled_pts[1] * sy])
     return (pts[0], pts[1])
 
 
@@ -1505,9 +1512,9 @@ def _render_single_panel(
             n = len(arr)
             if n == 0:
                 continue
-            mu = float(np.mean(arr))
+            mu = safe_mean(arr)
             med = float(r_quantile(arr, [0.5], qtype=7)[0])
-            sd_v = float(np.std(arr, ddof=1)) if n > 1 else 0.0
+            sd_v = safe_std(arr, ddof=1) if n > 1 else 0.0
             se_v = sd_v / math.sqrt(n) if n > 1 else 0.0
             ci95 = float(sp_stats.t.ppf(0.975, df=n - 1)) * se_v if n > 1 else 0.0
             pos_x = xv_num + (_dodge_offset(cl, dodge_w) if cl is not None else 0.0)

@@ -26,6 +26,110 @@ SpreadCiMethod = Literal["chiSquaredModel", "bootstrap"]
 _ORDINAL_SUPPORTED_QTYPES = frozenset({1, 3})
 
 
+def safe_mean(values: np.ndarray) -> float:
+    """Overflow-safe arithmetic mean for finite arrays."""
+    arr = np.asarray(values, dtype=np.float64)
+    n = len(arr)
+    if n == 0:
+        return math.nan
+    with np.errstate(over="ignore", invalid="ignore"):
+        mu = float(np.mean(arr))
+    if math.isfinite(mu):
+        return mu
+    scale = float(np.max(np.abs(arr)))
+    if scale == 0.0 or not math.isfinite(scale):
+        return math.nan
+    return float(np.mean(arr / scale)) * scale
+
+
+def safe_std(values: np.ndarray, *, ddof: int = 1) -> float:
+    """Scale-invariant standard deviation that avoids overflow/underflow on extreme scales."""
+    arr = np.asarray(values, dtype=np.float64)
+    n = len(arr)
+    if n <= ddof or not bool(np.all(np.isfinite(arr))):
+        return math.nan
+    if bool(np.all(arr == arr[0])):
+        return 0.0
+    mu = safe_mean(arr)
+    if not math.isfinite(mu):
+        return math.nan
+    d = arr - mu
+    scale = float(np.max(np.abs(d)))
+    if scale == 0.0:
+        return 0.0
+    if not math.isfinite(scale):
+        return math.nan
+    ds = d / scale
+    return float(scale * math.sqrt(float(np.dot(ds, ds)) / (n - ddof)))
+
+
+def safe_var(values: np.ndarray, *, ddof: int = 1) -> float:
+    """Scale-safe sample variance (returns Inf without warning only when sd^2 genuinely overflows float64)."""
+    sd = safe_std(values, ddof=ddof)
+    if not math.isfinite(sd):
+        return math.nan
+    with np.errstate(over="ignore"):
+        return float(sd * sd)
+
+
+def safe_bw_nrd0(values: np.ndarray) -> float:
+    """Scale-invariant Silverman rule-of-thumb bandwidth matching R `stats::bw.nrd0`."""
+    arr = np.asarray(values, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    n = len(arr)
+    if n < 2:
+        return 1.0
+    if bool(np.all(arr == arr[0])):
+        lo = abs(float(arr[0])) if abs(float(arr[0])) > 0.0 else 1.0
+        return 0.9 * lo * (n ** (-0.2))
+    mu = safe_mean(arr)
+    d = arr - mu
+    scale = float(np.max(np.abs(d)))
+    if scale == 0.0 or not math.isfinite(scale):
+        return 1.0
+    return float(bw_nrd0(d / scale)) * scale
+
+
+def safe_corrcoef_pair(xi: np.ndarray, xj: np.ndarray) -> float:
+    """Scale-invariant Pearson correlation between two equal-length finite arrays."""
+    n = len(xi)
+    if n < 2:
+        return math.nan
+    di = xi - safe_mean(xi)
+    dj = xj - safe_mean(xj)
+    si = float(np.max(np.abs(di)))
+    sj = float(np.max(np.abs(dj)))
+    if si == 0.0 or sj == 0.0 or not (math.isfinite(si) and math.isfinite(sj)):
+        return math.nan
+    ui = di / si
+    uj = dj / sj
+    denom = math.sqrt(float(np.dot(ui, ui)) * float(np.dot(uj, uj)))
+    if denom == 0.0 or not math.isfinite(denom):
+        return math.nan
+    r = float(np.dot(ui, uj)) / denom
+    return float(max(-1.0, min(1.0, r)))
+
+
+def safe_cov_pair(xi: np.ndarray, xj: np.ndarray, *, ddof: int = 1) -> float:
+    """Scale-safe sample covariance between two equal-length finite arrays."""
+    n = len(xi)
+    if n <= ddof:
+        return math.nan
+    di = xi - safe_mean(xi)
+    dj = xj - safe_mean(xj)
+    si = float(np.max(np.abs(di)))
+    sj = float(np.max(np.abs(dj)))
+    if si == 0.0 or sj == 0.0:
+        return 0.0
+    if not (math.isfinite(si) and math.isfinite(sj)):
+        return math.nan
+    ui = di / si
+    uj = dj / sj
+    scaled_cov = float(np.dot(ui, uj)) / (n - ddof)
+    with np.errstate(over="ignore"):
+        return float((scaled_cov * si) * sj)
+
+
 def fft_gaussian_kde(
     values: np.ndarray,
     *,
@@ -42,12 +146,21 @@ def fft_gaussian_kde(
     n = len(arr)
     if n < 2:
         raise ValueError("KDE requires at least 2 finite values")
-    bandwidth = bw if (bw is not None and bw > 0.0) else bw_nrd0(arr)
+    bandwidth = bw if (bw is not None and bw > 0.0) else safe_bw_nrd0(arr)
     if bandwidth <= 0.0 or not math.isfinite(bandwidth):
         raise ValueError("KDE bandwidth must be positive and finite")
 
-    lo = float(arr.min()) - cut * bandwidth
-    hi = float(arr.max()) + cut * bandwidth
+    # Standardize to O(1) coordinates so FFT frequency / step arithmetic never overflows or underflows.
+    mu = safe_mean(arr)
+    d = arr - mu
+    scale = max(float(np.max(np.abs(d))), bandwidth)
+    if scale <= 0.0 or not math.isfinite(scale):
+        scale = 1.0
+    u = d / scale
+    bw_u = bandwidth / scale
+
+    lo = float(u.min()) - cut * bw_u
+    hi = float(u.max()) + cut * bw_u
     if hi <= lo:
         hi = lo + 1.0
     # R pads the FFT grid by `2 * n_grid` with linear binning (`massdist`).
@@ -56,7 +169,7 @@ def fft_gaussian_kde(
         m <<= 1
     step = (hi - lo) / (m - 1)
     # Linearly bin observations onto grid indices [0, m-1]
-    pos = (arr - lo) / step
+    pos = (u - lo) / step
     idx_lo = np.floor(pos).astype(np.int64)
     frac = pos - idx_lo
     weights = np.zeros(2 * m, dtype=np.float64)
@@ -67,10 +180,11 @@ def fft_gaussian_kde(
 
     # Exact Gaussian kernel in frequency domain (mirrors R `density.default` kords)
     kords = np.fft.fftfreq(2 * m, d=step)
-    kernel_ft = np.exp(-2.0 * (math.pi * bandwidth * kords) ** 2)
+    kernel_ft = np.exp(-2.0 * (math.pi * bw_u * kords) ** 2)
     y_full = np.fft.ifft(np.fft.fft(weights) * kernel_ft).real / step
-    y_grid = np.maximum(0.0, y_full[:m])
-    x_grid = np.linspace(lo, hi, m)
+    with np.errstate(over="ignore", under="ignore"):
+        y_grid = np.maximum(0.0, y_full[:m]) / scale
+    x_grid = mu + np.linspace(lo, hi, m) * scale
     return x_grid, y_grid, bandwidth
 
 
@@ -138,10 +252,15 @@ def skewness_spss(values: np.ndarray) -> float:
         return math.nan
     if bool(np.all(arr == arr[0])) or float(np.ptp(arr)) == 0.0:
         return math.nan
-    sd = float(np.std(arr, ddof=1))
-    if sd == 0.0 or not math.isfinite(sd):
+    d = arr - safe_mean(arr)
+    scale = float(np.max(np.abs(d)))
+    if scale == 0.0 or not math.isfinite(scale):
         return math.nan
-    z = (arr - float(np.mean(arr))) / sd
+    ds = d / scale
+    sd_s = math.sqrt(float(np.dot(ds, ds)) / (n - 1.0))
+    if sd_s == 0.0 or not math.isfinite(sd_s):
+        return math.nan
+    z = ds / sd_s
     return float((n / ((n - 1.0) * (n - 2.0))) * np.sum(z**3))
 
 
@@ -160,11 +279,17 @@ def kurtosis_spss(values: np.ndarray) -> float:
         return math.nan
     if bool(np.all(arr == arr[0])) or float(np.ptp(arr)) == 0.0:
         return math.nan
-    var = float(np.var(arr, ddof=1))
-    if var == 0.0 or not math.isfinite(var):
+    d = arr - safe_mean(arr)
+    scale = float(np.max(np.abs(d)))
+    if scale == 0.0 or not math.isfinite(scale):
         return math.nan
-    m4 = float(np.sum((arr - float(np.mean(arr))) ** 4))
-    term1 = (n * (n + 1.0)) / ((n - 1.0) * (n - 2.0) * (n - 3.0)) * (m4 / (var * var))
+    ds = d / scale
+    sd_s = math.sqrt(float(np.dot(ds, ds)) / (n - 1.0))
+    if sd_s == 0.0 or not math.isfinite(sd_s):
+        return math.nan
+    z = ds / sd_s
+    z4_sum = float(np.sum(z**4))
+    term1 = (n * (n + 1.0)) / ((n - 1.0) * (n - 2.0) * (n - 3.0)) * z4_sum
     term2 = (3.0 * (n - 1.0) ** 2) / ((n - 2.0) * (n - 3.0))
     return float(term1 - term2)
 
@@ -242,19 +367,24 @@ def _bootstrap_stat_ci(
     rng = np.random.default_rng(_bootstrap_seed(seed_tag))
     draws = np.empty(n_boot, dtype=np.float64)
     # Chunk to cap peak memory at ~8 MiB regardless of n * n_boot
+    mu0 = safe_mean(values)
+    d0 = values - mu0
+    scale = float(np.max(np.abs(d0)))
+    scaled = d0 / scale if (scale > 0.0 and math.isfinite(scale)) else d0
     max_elems = 1_000_000
     chunk = max(1, min(n_boot, max_elems // max(1, n)))
     pos = 0
     while pos < n_boot:
         b = min(chunk, n_boot - pos)
         idx = rng.integers(0, n, size=(b, n))
-        sample = values[idx]
+        sample = scaled[idx]
         if stat_kind == "mean":
-            draws[pos : pos + b] = np.mean(sample, axis=1)
+            draws[pos : pos + b] = mu0 + np.mean(sample, axis=1) * scale
         elif stat_kind == "sd":
-            draws[pos : pos + b] = np.std(sample, axis=1, ddof=1)
+            draws[pos : pos + b] = np.std(sample, axis=1, ddof=1) * scale
         else:
-            draws[pos : pos + b] = np.var(sample, axis=1, ddof=1)
+            with np.errstate(over="ignore"):
+                draws[pos : pos + b] = np.var(sample, axis=1, ddof=1) * (scale * scale)
         pos += b
     alpha = 1.0 - ci_level
     lo, hi = r_quantile(draws, [alpha / 2.0, 1.0 - alpha / 2.0], qtype=7).tolist()
@@ -275,16 +405,16 @@ def mean_ci(
     if method == "oneSampleTTest":
         if len(np.unique(values)) <= 2:
             return (math.nan, math.nan)
-        mu = float(np.mean(values))
-        se = float(np.std(values, ddof=1)) / math.sqrt(n)
+        mu = safe_mean(values)
+        se = safe_std(values, ddof=1) / math.sqrt(n)
         alpha = 1.0 - ci_level
         crit = float(sp_stats.t.ppf(1.0 - alpha / 2.0, df=n - 1))
         return (mu - crit * se, mu + crit * se)
     if method == "normalModel":
-        mu = float(np.mean(values))
+        mu = safe_mean(values)
         if bool(np.all(values == values[0])) or float(np.ptp(values)) == 0.0:
             return (mu, mu)
-        se = float(np.std(values, ddof=1)) / math.sqrt(n)
+        se = safe_std(values, ddof=1) / math.sqrt(n)
         alpha = 1.0 - ci_level
         crit = float(sp_stats.norm.ppf(1.0 - alpha / 2.0))
         return (mu - crit * se, mu + crit * se)
@@ -305,12 +435,17 @@ def variance_ci(
     if method == "chiSquaredModel":
         if bool(np.all(values == values[0])) or float(np.ptp(values)) == 0.0:
             return (0.0, 0.0)
-        var = float(np.var(values, ddof=1))
+        sd = safe_std(values, ddof=1)
+        if not math.isfinite(sd):
+            return (math.nan, math.nan)
         df = n - 1
         alpha = 1.0 - ci_level
         chi_hi = float(sp_stats.chi2.ppf(1.0 - alpha / 2.0, df=df))
         chi_lo = float(sp_stats.chi2.ppf(alpha / 2.0, df=df))
-        return ((df * var) / chi_hi, (df * var) / chi_lo)
+        with np.errstate(over="ignore"):
+            v_lo = float(np.float64(sd * math.sqrt(df / chi_hi)) ** 2)
+            v_hi = float(np.float64(sd * math.sqrt(df / chi_lo)) ** 2)
+        return (v_lo, v_hi)
     return _bootstrap_stat_ci(values, "var", ci_level, n_boot, seed_tag)
 
 
@@ -323,10 +458,19 @@ def sd_ci(
     seed_tag: str = "sd",
 ) -> tuple[float, float]:
     if method == "chiSquaredModel":
-        v_lo, v_hi = variance_ci(values, ci_level=ci_level, method="chiSquaredModel")
-        if not (math.isfinite(v_lo) and math.isfinite(v_hi)):
+        n = len(values)
+        if n < 2 or not bool(np.all(np.isfinite(values))):
             return (math.nan, math.nan)
-        return (math.sqrt(max(0.0, v_lo)), math.sqrt(max(0.0, v_hi)))
+        if bool(np.all(values == values[0])) or float(np.ptp(values)) == 0.0:
+            return (0.0, 0.0)
+        sd = safe_std(values, ddof=1)
+        if not math.isfinite(sd):
+            return (math.nan, math.nan)
+        df = n - 1
+        alpha = 1.0 - ci_level
+        chi_hi = float(sp_stats.chi2.ppf(1.0 - alpha / 2.0, df=df))
+        chi_lo = float(sp_stats.chi2.ppf(alpha / 2.0, df=df))
+        return (float(sd * math.sqrt(df / chi_hi)), float(sd * math.sqrt(df / chi_lo)))
     return _bootstrap_stat_ci(values, "sd", ci_level, n_boot, seed_tag)
 
 
@@ -342,12 +486,12 @@ def _pair_cov_or_cor(
     if kind == "covariance":
         if const_i or const_j:
             return 0.0
-        return float(np.cov(xi, xj, ddof=1)[0, 1])
+        return safe_cov_pair(xi, xj, ddof=1)
     if const_i or const_j:
         return math.nan
     if same_col:
         return 1.0
-    return float(np.corrcoef(xi, xj)[0, 1])
+    return safe_corrcoef_pair(xi, xj)
 
 
 def association_matrix(

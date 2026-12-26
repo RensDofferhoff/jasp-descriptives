@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from scipy import stats as sp_stats
 
 import jasp
-from jasp_stats import bw_nrd0, r_quantile
+from jasp_stats import r_quantile
 
 from ._common import (
     coerce_bool,
@@ -35,7 +35,7 @@ from ._common import (
     unwrap_component_scalar,
     unwrap_jasp_float,
 )
-from .stats import fft_gaussian_kde
+from .stats import fft_gaussian_kde, safe_bw_nrd0, safe_mean, safe_std
 
 
 # ── Options Model (1:1 parity with raincloudPlots.qml & raincloudPlotsWrapper.R) ──
@@ -332,8 +332,8 @@ def _compute_raincloud_intervals(
             if n == 0:
                 res[key] = {"mean": math.nan, "sd": math.nan, "se": math.nan, "lo": math.nan, "hi": math.nan}
                 continue
-            mu = float(np.mean(arr))
-            sd_v = float(np.std(arr, ddof=1)) if n > 1 else math.nan
+            mu = safe_mean(arr)
+            sd_v = safe_std(arr, ddof=1) if n > 1 else math.nan
             se_v = sd_v / math.sqrt(n) if (n > 1 and math.isfinite(sd_v)) else math.nan
             if interval_option == "sd":
                 hw = sd_v
@@ -401,8 +401,8 @@ def _compute_raincloud_intervals(
         if n == 0:
             res_w[key] = {"mean": math.nan, "sd": math.nan, "se": math.nan, "lo": math.nan, "hi": math.nan}
             continue
-        mu = float(np.mean(raw_arr))
-        sd_adj = float(np.std(norm_arr, ddof=1)) * morey_corr if n > 1 else math.nan
+        mu = safe_mean(raw_arr)
+        sd_adj = safe_std(norm_arr, ddof=1) * morey_corr if n > 1 else math.nan
         se_adj = sd_adj / math.sqrt(n) if (n > 1 and math.isfinite(sd_adj)) else math.nan
         if interval_option == "sd":
             hw = sd_adj
@@ -817,7 +817,7 @@ def build_raincloud_plot_step(
 
         # 1. Half-violin KDE
         if show_vio and len(g_vals) >= 2 and float(np.ptp(g_vals)) > 0.0:
-            bw = bw_nrd0(g_vals) * vio_smoothing
+            bw = safe_bw_nrd0(g_vals) * vio_smoothing
             x_grid, dens_grid, _ = fft_gaussian_kde(g_vals, n_grid=128, bw=bw, cut=1.5)
             # Trim to data range (matching StatHalfYdensity_custom trim=TRUE)
             lo_v, hi_v = float(g_vals.min()), float(g_vals.max())

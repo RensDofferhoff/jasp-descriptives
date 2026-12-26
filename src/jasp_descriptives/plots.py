@@ -19,6 +19,8 @@ import jasp_graphs as jg
 from .stats import (
     fft_gaussian_kde,
     histogram_bin_edges,
+    safe_mean,
+    safe_std,
 )
 
 
@@ -141,13 +143,17 @@ def _loess_1d(
             y_hat = np.full(len(x_eval), float(np.mean(y)), dtype=np.float64)
         return y_hat, np.zeros_like(y_hat), 1.0
 
+    y_mid = 0.5 * (float(np.min(y)) + float(np.max(y)))
+    y_scale = float(np.max(np.abs(y - y_mid)))
+    ys = (y - y_mid) / y_scale if (y_scale > 0.0 and math.isfinite(y_scale)) else np.zeros_like(y)
+
     q = max(3, min(n, int(math.floor(span * n))))
     y_hat = np.empty(len(x_eval), dtype=np.float64)
     se_hat = np.empty(len(x_eval), dtype=np.float64)
 
     if n <= 1000:
         L = np.vstack([_loess_eval_weights(x, float(xi), q)[1] for xi in x])
-        r = y - (L @ y)
+        r = ys - (L @ ys)
         I_L = np.eye(n, dtype=np.float64) - L
         M = I_L.T @ I_L
         delta1 = max(1.0, float(np.trace(M)))
@@ -156,8 +162,8 @@ def _loess_1d(
         s = math.sqrt(max(0.0, float(np.sum(r * r)) / delta1))
         for idx, x0 in enumerate(x_eval.tolist()):
             _, l0 = _loess_eval_weights(x, float(x0), q)
-            y_hat[idx] = float(l0 @ y)
-            se_hat[idx] = s * math.sqrt(max(0.0, float(np.sum(l0 * l0))))
+            y_hat[idx] = y_mid + float(l0 @ ys) * y_scale
+            se_hat[idx] = (s * math.sqrt(max(0.0, float(np.sum(l0 * l0))))) * y_scale
         return y_hat, se_hat, df_eff
 
     df_eff = float(max(1, n - 4))
@@ -166,18 +172,18 @@ def _loess_1d(
         order = np.argpartition(dist, q - 1)[:q]
         d_max = float(np.max(dist[order]))
         if d_max <= 0.0:
-            y_hat[idx] = float(np.mean(y[order]))
-            se_hat[idx] = float(np.std(y[order], ddof=1) / math.sqrt(q)) if q > 1 else 0.0
+            y_hat[idx] = safe_mean(y[order])
+            se_hat[idx] = safe_std(y[order], ddof=1) / math.sqrt(q) if q > 1 else 0.0
             continue
         u = dist[order] / (d_max * 1.0001)
         w = (1.0 - u**3) ** 3
         x_sub = x[order]
         xw = (x_sub - float(x0)) / d_max
-        yw = y[order]
+        yw = ys[order]
         n_uniq = int(np.unique(x_sub).size)
         deg = 2 if (n_uniq >= 3 and q >= 4) else (1 if n_uniq >= 2 else 0)
         if deg == 0:
-            y_hat[idx] = float(np.average(yw, weights=w))
+            y_hat[idx] = y_mid + float(np.average(yw, weights=w)) * y_scale
             se_hat[idx] = 0.0
             continue
         cols = [np.ones(q, dtype=np.float64), xw] + ([xw * xw] if deg == 2 else [])
@@ -193,10 +199,10 @@ def _loess_1d(
             s2 = float(np.sum(w * resid * resid)) / eff_df
             inv_xtwx = np.linalg.inv(reg)
             cov = inv_xtwx @ xtw2x @ inv_xtwx
-            y_hat[idx] = float(beta[0])
-            se_hat[idx] = math.sqrt(max(0.0, s2 * float(cov[0, 0])))
+            y_hat[idx] = y_mid + float(beta[0]) * y_scale
+            se_hat[idx] = math.sqrt(max(0.0, s2 * float(cov[0, 0]))) * y_scale
         except np.linalg.LinAlgError:
-            y_hat[idx] = float(np.average(yw, weights=w))
+            y_hat[idx] = y_mid + float(np.average(yw, weights=w)) * y_scale
             se_hat[idx] = 0.0
     return y_hat, se_hat, df_eff
 
@@ -477,8 +483,8 @@ def interval_plot_chart(
         gv = np.array([v for gr, v in zip(grp_list, val_arr.tolist()) if gr == g], dtype=np.float64)
         if len(gv) == 0:
             continue
-        mu = float(np.mean(gv))
-        err = z_crit * float(np.std(gv, ddof=1)) / math.sqrt(len(gv)) if len(gv) > 1 else 0.0
+        mu = safe_mean(gv)
+        err = z_crit * safe_std(gv, ddof=1) / math.sqrt(len(gv)) if len(gv) > 1 else 0.0
         g_names.append(g)
         means.append(mu)
         los.append(mu - err)

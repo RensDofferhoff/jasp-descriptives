@@ -29,7 +29,7 @@ from ._common import (
     resolve_discrete_palette,
     unwrap_jasp_float,
 )
-from .stats import fft_gaussian_kde
+from .stats import fft_gaussian_kde, safe_mean, safe_std
 
 
 # ── Options Model (1:1 parity with FlexplotForm.qml & flexplotWrapper.R) ─────
@@ -231,10 +231,10 @@ def _categorical_summary(
     if intervals == "Quartiles":
         q1, med, q3 = r_quantile(vals, [0.25, 0.5, 0.75], qtype=7).tolist()
         return (float(med), float(q1), float(q3))
-    mu = float(np.mean(vals))
+    mu = safe_mean(vals)
     if n < 2:
         return (mu, mu, mu)
-    sd_v = float(np.std(vals, ddof=1))
+    sd_v = safe_std(vals, ddof=1)
     if intervals == "Standard deviations":
         return (mu, mu - sd_v, mu + sd_v)
     # "Standard errors" in Flexplot QML = 95% confidence interval for the mean

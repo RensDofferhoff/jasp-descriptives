@@ -43,6 +43,9 @@ from .stats import (
     ordinal_quantile_type,
     r_quantile,
     r_quantile_scalar,
+    safe_mean,
+    safe_std,
+    safe_var,
     sd_ci,
     sek_spss,
     ses_spss,
@@ -592,14 +595,14 @@ def compute_variable_summary(
                 has_neg = bool(np.any(arr == -np.inf))
                 out["mean"] = math.nan if (has_pos and has_neg) else (math.inf if has_pos else -math.inf)
             else:
-                out["mean"] = float(np.mean(arr))
+                out["mean"] = safe_mean(arr)
         if want_se_mean:
             if valid < 2 or has_inf:
                 out["se_mean"] = math.nan
             elif is_const_finite:
                 out["se_mean"] = 0.0
             else:
-                out["se_mean"] = float(np.std(arr, ddof=1)) / math.sqrt(valid)
+                out["se_mean"] = safe_std(arr, ddof=1) / math.sqrt(valid)
         if want_mean_geom:
             out["mean_geom"] = geometric_mean(arr) if valid > 0 else math.nan
         if want_mean_harm:
@@ -624,7 +627,7 @@ def compute_variable_summary(
             elif is_const_finite:
                 out["sd"] = 0.0
             else:
-                out["sd"] = float(np.std(arr, ddof=1))
+                out["sd"] = safe_std(arr, ddof=1)
         if want_sd_ci:
             assert sd_ci_level is not None and sd_ci_method is not None
             lo, hi = (
@@ -643,8 +646,8 @@ def compute_variable_summary(
                 if is_const_finite:
                     out["cv"] = 0.0 if float(arr[0]) != 0.0 else math.nan
                 else:
-                    mu = float(np.mean(arr))
-                    out["cv"] = float(np.std(arr, ddof=1)) / mu if mu != 0.0 else math.nan
+                    mu = safe_mean(arr)
+                    out["cv"] = safe_std(arr, ddof=1) / mu if mu != 0.0 else math.nan
             else:
                 out["cv"] = math.nan
         if want_mad or want_mad_robust:
@@ -666,7 +669,7 @@ def compute_variable_summary(
             elif is_const_finite:
                 out["variance"] = 0.0
             else:
-                out["variance"] = float(np.var(arr, ddof=1))
+                out["variance"] = safe_var(arr, ddof=1)
         if want_var_ci:
             assert var_ci_level is not None and var_ci_method is not None
             lo, hi = (
