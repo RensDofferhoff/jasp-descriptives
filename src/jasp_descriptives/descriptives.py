@@ -52,7 +52,7 @@ from .stats import (
     variance_ci,
 )
 
-VarMeasureType = Literal["scale", "ordinal", "nominal"]
+VarMeasureType = Literal["scale", "ordinal", "nominal", "unstructured"]
 
 
 from ._common import unwrap_jasp_float, unwrap_qml as _unwrap_qml
@@ -353,6 +353,8 @@ def _infer_measure_type(series: pl.Series) -> VarMeasureType:
     dt = series.dtype
     if dt.is_float() or dt.is_integer():
         return "scale"
+    if dt == pl.String:
+        return "unstructured"
     return "nominal"
 
 
@@ -364,10 +366,17 @@ def _resolve_var_types(
     resolved: list[VarMeasureType] = []
     for idx, var in enumerate(variables):
         raw = declared_types[idx].lower() if idx < len(declared_types) else ""
-        if raw in ("scale", "ordinal", "nominal"):
+        if raw in ("scale", "ordinal", "nominal", "unstructured"):
             resolved.append(raw)  # type: ignore[arg-type]
         else:
-            s = data.select([var]).to_polars().get_column(var)
+            try:
+                m = data.column_meta(var).measure
+                if m in ("scale", "ordinal", "nominal", "unstructured"):
+                    resolved.append(m)  # type: ignore[arg-type]
+                    continue
+            except Exception:
+                pass
+            s = data.select([var]).scan_polars().head(0).collect().get_column(var)
             resolved.append(_infer_measure_type(s))
     return resolved
 
@@ -524,6 +533,30 @@ def compute_variable_summary(
     qtype: int | None,
     want_sum: bool,
 ) -> VarSummaryResult:
+    res = VarSummaryResult(var=var, var_type=var_type, level=level)
+    out = res.stats
+
+    # Pure lazy Polars fast path for Unstructured Text (Valid/Missing only) and Nominal
+    # columns when Mode is not requested — zero `.to_list()` or full-column materialization!
+    if var_type == "unstructured" or (var_type == "nominal" and not want_mode):
+        lf = sub.scan_polars()
+        if split_by and level is not None:
+            lf = lf.filter(
+                pl.col(split_by).is_not_null() & (pl.col(split_by).cast(pl.String) == level)
+            )
+        counts = lf.select(
+            pl.len().alias("_n"),
+            pl.col(var).null_count().alias("_m"),
+        ).collect()
+        n_total = int(counts["_n"][0])
+        missing = int(counts["_m"][0])
+        valid = n_total - missing
+        if want_valid:
+            out["valid"] = valid
+        if want_missing:
+            out["missing"] = missing
+        return res
+
     df = sub.to_polars()
     global_levels = _ordered_levels_for_col(sub, var) if var_type != "scale" else None
 
@@ -531,8 +564,6 @@ def compute_variable_summary(
         df = _filter_split_level(df, split_by, level)
     col = df.get_column(var)
 
-    res = VarSummaryResult(var=var, var_type=var_type, level=level)
-    out = res.stats
     eff_qtype = qtype if qtype is not None else 7
 
     if var_type == "scale":
@@ -2039,7 +2070,7 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
 
     var_types = _resolve_var_types(data, opts.variables, opts.variables_types)
     scale_vars = [v for v, t in zip(opts.variables, var_types) if t == "scale"]
-    cat_vars = [v for v, t in zip(opts.variables, var_types) if t != "scale"]
+    cat_vars = [v for v, t in zip(opts.variables, var_types) if t in ("nominal", "ordinal")]
 
     split_by = opts.split_by.strip()
     split_levels: list[str | None]
@@ -2082,6 +2113,7 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
         sub = data.select(proj_cols)
         is_scale = vtype == "scale"
         is_ord = vtype == "ordinal"
+        is_cat = vtype in ("nominal", "ordinal")
         want_mean_ci_an = is_scale and opts.mean_ci and not want_boot_mean
         want_sd_ci_an = is_scale and opts.sd_ci and not want_boot_sd
         want_var_ci_an = is_scale and opts.variance_ci and not want_boot_var
@@ -2101,7 +2133,7 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                 lvl,
                 opts.valid,
                 opts.missing,
-                (opts.mode if not is_scale else False),
+                (opts.mode if is_cat else False),
                 (opts.median if (is_scale or is_ord) else False),
                 (opts.mean_arithmetic if is_scale else False),
                 (opts.se_mean if is_scale else False),
@@ -2254,6 +2286,8 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
         omitted_vars: list[str] = []
         emitted_freq = 0
         for v_idx, (var, vtype) in enumerate(zip(opts.variables, var_types)):
+            if vtype == "unstructured":
+                continue
             proj_cols = [var, split_by] if split_by else [var]
             sub = data.select(proj_cols)
             ft = compute_frequency_table(
@@ -2376,9 +2410,11 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                             footnotes=[{"id": "decimal", "text": sl["footnote"]}],
                         )
 
-    # 5. Distribution Plots (all variables)
+    # 5. Distribution Plots (all structured variables; unstructured text skipped)
     if opts.distribution_plots:
         for v_idx, (var, vtype) in enumerate(zip(opts.variables, var_types)):
+            if vtype == "unstructured":
+                continue
             jasp.check_cancelled()
             proj_cols = [var, split_by] if split_by else [var]
             sub = data.select(proj_cols)
@@ -2549,11 +2585,13 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
                         height=320,
                     )
 
-    # 10. Dot Plots (all variables — guarded at 5k rows)
+    # 10. Dot Plots (structured variables — guarded at 5k rows)
     if opts.dot_plot:
         with report.optional("dot_lim", title="Dot Plots"):
             _guard_dot_plot(data.select([opts.variables[0]]))
             for v_idx, (var, vtype) in enumerate(zip(opts.variables, var_types)):
+                if vtype == "unstructured":
+                    continue
                 proj_cols = [var, split_by] if split_by else [var]
                 sub = data.select(proj_cols)
                 for l_idx, lvl in enumerate(split_levels):
@@ -2717,6 +2755,8 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
     if opts.density_plot:
         sep_var = opts.density_plot_separate.strip()
         for v_idx, (var, vtype) in enumerate(zip(opts.variables, var_types)):
+            if vtype == "unstructured":
+                continue
             proj_cols = [var]
             if sep_var and sep_var not in proj_cols:
                 proj_cols.append(sep_var)
@@ -2756,6 +2796,8 @@ def descriptives(data: jasp.Dataset, opts: DescriptivesOptions) -> jasp.Report:
         h_var = opts.heatmap_horizontal_axis.strip()
         v_var = opts.heatmap_vertical_axis.strip()
         for v_idx, (var, vtype) in enumerate(zip(opts.variables, var_types)):
+            if vtype == "unstructured":
+                continue
             proj_cols = list(dict.fromkeys([var, h_var, v_var] + ([split_by] if split_by else [])))
             sub = data.select(proj_cols)
             stat = opts.heatmap_stat_continuous if vtype == "scale" else opts.heatmap_stat_discrete

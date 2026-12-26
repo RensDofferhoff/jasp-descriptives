@@ -1344,3 +1344,71 @@ def test_descriptives_declarative_column_constraints() -> None:
     assert exc_max.value.errors[0].code == "max_levels"
 
 
+def test_descriptives_unstructured_text_fast_path_and_explicit_nominal_cast() -> None:
+    """Unstructured `pl.String` columns report Valid/Missing via Polars without factorizing,
+    skip categorical-only Mode/Frequency/Plots, and still compute them when explicitly cast to `nominal`."""
+    df = pl.DataFrame(
+        {
+            "score": [1.0, 2.0, 3.0, None, 5.0],
+            "notes": pl.Series("notes", ["alpha", "beta", "alpha", None, "gamma"], dtype=pl.String),
+            "grp": pl.Series("grp", ["A", "A", "B", "B", "B"], dtype=pl.Enum(["A", "B"])),
+        }
+    )
+
+    # 1. Default unstructured: Valid=4, Missing=1, Mode/Mean/SD/Min/Max blank, zero freq tables or plots for `notes`
+    res_unstr = jasp.testing.run(
+        descriptives,
+        df,
+        {
+            "variables": {"value": ["score", "notes", "grp"], "types": ["scale", "unstructured", "nominal"]},
+            "descriptivesTableTransposed": True,
+            "valid": True,
+            "missing": True,
+            "mode": True,
+            "meanArithmetic": True,
+            "frequencyTables": True,
+            "distributionPlots": True,
+            "dotPlot": True,
+            "pieChart": True,
+        },
+        record_stream=False,
+    )
+    assert res_unstr.document.status == "complete"
+    stats_tbl = res_unstr.table("descriptives_main")
+    by_var = {r["variable"]: r for r in stats_tbl.rows}
+    assert by_var["notes"]["valid"] == 4
+    assert by_var["notes"]["missing"] == 1
+    assert by_var["notes"]["mode"] is None
+    assert by_var["notes"]["mean"] is None
+    assert by_var["grp"]["mode"] == "B"
+
+    all_tables = {t["id"]: t for t in _nodes_by_type(res_unstr.document, "table")}
+    all_plots = _nodes_by_type(res_unstr.document, "plot")
+    assert "freq_2" in all_tables  # grp (index 2, nominal)
+    assert "freq_1" not in all_tables  # notes (index 1, unstructured)
+    assert not any("notes" in str(p.get("title", "")) for p in all_plots)
+
+    # 2. Explicit user cast `notes` -> `nominal`: Mode ("alpha") & Frequency table ARE computed
+    res_cast = jasp.testing.run(
+        descriptives,
+        df,
+        {
+            "variables": {"value": ["notes"], "types": ["nominal"]},
+            "descriptivesTableTransposed": True,
+            "valid": True,
+            "missing": True,
+            "mode": True,
+            "frequencyTables": True,
+        },
+        record_stream=False,
+    )
+    assert res_cast.document.status == "complete"
+    cast_tbl = res_cast.table("descriptives_main")
+    assert cast_tbl.rows[0]["valid"] == 4
+    assert cast_tbl.rows[0]["missing"] == 1
+    assert cast_tbl.rows[0]["mode"] == "alpha"
+    cast_tables = {t["id"]: t for t in _nodes_by_type(res_cast.document, "table")}
+    assert "freq_0" in cast_tables
+
+
+
