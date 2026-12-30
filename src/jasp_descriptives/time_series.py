@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import math
 import re
 from typing import Any, Literal
@@ -10,388 +9,75 @@ from typing import Any, Literal
 import altair as alt
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field
 from scipy import stats as sp_stats
 
 import jasp
 import jasp_graphs as jg
-
-from ._common import (
-    coerce_int,
-    coerce_single_str,
-    coerce_str_list,
+from jasp.time import (
     column_meta_to_dict,
-    extract_qml_types,
-    fit_smoother_1d,
-    normalize_ci_level,
+    epoch_to_display_utc,
+    epoch_to_iso_utc,
+    interpret_time_values,
     series_to_numeric_float,
-    unwrap_component_scalar,
-    unwrap_jasp_float,
 )
+
+from ._common import fit_smoother_1d
 from .stats import fft_gaussian_kde, safe_corrcoef_pair, safe_mean, safe_std, safe_var
 
 
 # ── Options Model (1:1 parity with DescriptivesTimeSeriesForm.qml) ───────────
 
 
-class DescriptivesTimeSeriesOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    dependent: str = ""
-    dependent_types: list[str] = Field(default_factory=list, alias="dependent.types")
-    time: str = ""
-    time_types: list[str] = Field(default_factory=list, alias="time.types")
-    descriptives_table_transposed: bool = Field(default=False, alias="descriptivesTableTransposed")
+class DescriptivesTimeSeriesOptions(jasp.OptionsModel):
+    dependent: jasp.QmlVar = ""
+    dependent_types: jasp.QmlVars = Field(default_factory=list, alias="dependent.types")
+    time: jasp.QmlVar = ""
+    time_types: jasp.QmlVars = Field(default_factory=list, alias="time.types")
+    descriptives_table_transposed: jasp.QmlBool = False
 
     # Filtering
-    filter: bool = False
-    filter_by: Literal["row", "time", "date"] = Field(default="row", alias="filterBy")
-    row_start: Any = Field(default=1, alias="rowStart")
-    row_end: Any = Field(default=100, alias="rowEnd")
-    time_start: Any = Field(default=1.0, alias="timeStart")
-    time_end: Any = Field(default=100.0, alias="timeEnd")
-    date_start: str = Field(default="", alias="dateStart")
-    date_end: str = Field(default="", alias="dateEnd")
+    filter: jasp.QmlBool = False
+    filter_by: Literal["row", "time", "date"] = "row"
+    row_start: Any = 1
+    row_end: Any = 100
+    time_start: Any = 1.0
+    time_end: Any = 100.0
+    date_start: jasp.QmlStr = ""
+    date_end: jasp.QmlStr = ""
 
     # Time series plot
-    time_series_plot: bool = Field(default=True, alias="timeSeriesPlot")
-    time_series_plot_type: Literal["points", "line", "both"] = Field(
-        default="both", alias="timeSeriesPlotType"
-    )
-    time_series_plot_distribution: Literal["density", "histogram", "none"] = Field(
-        default="none", alias="timeSeriesPlotDistribution"
-    )
+    time_series_plot: jasp.QmlBool = True
+    time_series_plot_type: Literal["points", "line", "both"] = "both"
+    time_series_plot_distribution: Literal["density", "histogram", "none"] = "none"
 
     # Lag plot
-    lag_plot: bool = Field(default=False, alias="lagPlot")
-    lag_plot_lag: int = Field(default=1, ge=1, alias="lagPlotLag")
-    lag_plot_regression_line: bool = Field(default=True, alias="lagPlotRegressionLine")
-    lag_plot_regression_type: Literal["smooth", "linear"] = Field(
-        default="smooth", alias="lagPlotRegressionType"
-    )
-    lag_plot_regression_ci: bool = Field(default=True, alias="lagPlotRegressionCi")
-    lag_plot_regression_ci_level: float = Field(
-        default=0.95, gt=0.0, lt=1.0, alias="lagPlotRegressionCiLevel"
-    )
+    lag_plot: jasp.QmlBool = False
+    lag_plot_lag: jasp.QmlInt = Field(default=1, ge=1)
+    lag_plot_regression_line: jasp.QmlBool = True
+    lag_plot_regression_type: Literal["smooth", "linear"] = "smooth"
+    lag_plot_regression_ci: jasp.QmlBool = True
+    lag_plot_regression_ci_level: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
 
     # ACF
-    acf: bool = False
-    acf_na_action: Literal["listwise", "longest"] = Field(default="listwise", alias="acfNaAction")
-    acf_max_lag: int = Field(default=10, ge=1, alias="acfMaxLag")
-    acf_zero_lag: bool = Field(default=False, alias="acfZeroLag")
-    acf_ci: bool = Field(default=True, alias="acfCi")
-    acf_ci_level: float = Field(default=0.95, gt=0.0, lt=1.0, alias="acfCiLevel")
-    acf_ci_type: Literal["whiteNoise", "movingAverage"] = Field(
-        default="whiteNoise", alias="acfCiType"
-    )
+    acf: jasp.QmlBool = False
+    acf_na_action: Literal["listwise", "longest"] = "listwise"
+    acf_max_lag: jasp.QmlInt = Field(default=10, ge=1)
+    acf_zero_lag: jasp.QmlBool = False
+    acf_ci: jasp.QmlBool = True
+    acf_ci_level: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
+    acf_ci_type: Literal["whiteNoise", "movingAverage"] = "whiteNoise"
 
     # PACF
-    pacf: bool = False
-    pacf_na_action: Literal["listwise", "longest"] = Field(default="listwise", alias="pacfNaAction")
-    pacf_max_lag: int = Field(default=10, ge=1, alias="pacfMaxLag")
-    pacf_ci: bool = Field(default=True, alias="pacfCi")
-    pacf_ci_level: float = Field(default=0.95, gt=0.0, lt=1.0, alias="pacfCiLevel")
+    pacf: jasp.QmlBool = False
+    pacf_na_action: Literal["listwise", "longest"] = "listwise"
+    pacf_max_lag: jasp.QmlInt = Field(default=10, ge=1)
+    pacf_ci: jasp.QmlBool = True
+    pacf_ci_level: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
 
     # Wrapper plot sizing
-    plot_width: int = Field(default=480, ge=100, le=2400, alias="plotWidth")
-    plot_height: int = Field(default=320, ge=100, le=2400, alias="plotHeight")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _coerce_qml(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        out = unwrap_jasp_float(dict(data))
-        for key, tkey in (("dependent", "dependent.types"), ("time", "time.types")):
-            if key in out and tkey not in out and tkey.replace(".", "_") not in out:
-                t = extract_qml_types(out[key])
-                if t:
-                    out[tkey] = t
-        return out
-
-    @field_validator("dependent_types", "time_types", mode="before")
-    @classmethod
-    def _v_list(cls, v: Any) -> list[str]:
-        return coerce_str_list(v)
-
-    @field_validator("dependent", "time", "date_start", "date_end", mode="before")
-    @classmethod
-    def _v_str(cls, v: Any) -> str:
-        return coerce_single_str(v)
-
-    @field_validator("lag_plot_lag", "acf_max_lag", "pacf_max_lag", "plot_width", "plot_height", mode="before")
-    @classmethod
-    def _v_int(cls, v: Any) -> int:
-        return max(1, coerce_int(v, default=1))
-
-    @field_validator(
-        "lag_plot_regression_ci_level",
-        "acf_ci_level",
-        "pacf_ci_level",
-        mode="before",
-    )
-    @classmethod
-    def _v_ci(cls, v: Any) -> float:
-        return normalize_ci_level(v, default=0.95)
-
-
-# ── Strict Time / Date Interpretation (exact port of timeSeriesInput.R) ──────
-
-
-_NUMBER_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
-_YEAR_MONTH_RE = re.compile(r"^[0-9]{4}\.[0-9]{1,2}$")
-_SHORT_DATE_RE = re.compile(r"^([0-9]{1,2})[-/.]([0-9]{1,2})(?:[-/.]([0-9]{1,2}))?\.?$")
-_DATE_RE = re.compile(
-    r"^([0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}|[0-9]{1,2}[-/.][0-9]{1,2}[-/.][0-9]{4})"
-    r"(?:[T ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(\.[0-9]+)?)?(Z|[+-][0-9]{2}:?[0-9]{2})?)?$"
-)
-_NONFINITE_STRS = frozenset({"Inf", "+Inf", "-Inf", "Infinity", "+Infinity", "-Infinity", "NaN", "NA"})
-
-_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
-_LOWER_EPOCH = (dt.datetime(1, 1, 1, tzinfo=dt.timezone.utc) - _EPOCH).total_seconds()
-_UPPER_EPOCH = (dt.datetime(9999, 12, 31, tzinfo=dt.timezone.utc) - _EPOCH).total_seconds() + 86400.0
-
-
-def _valid_gregorian_date(year: int, month: int, day: int) -> bool:
-    if year < 1 or year > 9999 or month < 1 or month > 12 or day < 1:
-        return False
-    leap = (year % 4 == 0) and (year % 100 != 0 or year % 400 == 0)
-    days = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
-    return day <= days[month - 1]
-
-
-def _is_short_date(text: str) -> bool:
-    m = _SHORT_DATE_RE.match(text)
-    if not m:
-        return False
-    a, b = int(m.group(1)), int(m.group(2))
-    return 1 <= a <= 31 and 1 <= b <= 31 and min(a, b) <= 12
-
-
-def _utc_epoch_seconds(year: int, month: int, day: int, hour: int, minute: int, second: float, offset_sec: int) -> float:
-    base = dt.datetime(year, month, day, tzinfo=dt.timezone.utc)
-    return (base - _EPOCH).total_seconds() + hour * 3600.0 + minute * 60.0 + second - float(offset_sec)
-
-
-def interpret_time_values(values: list[Any], dtype: pl.DataType | None = None) -> dict[str, Any]:
-    """Strict Time column interpreter matching Classic R `.tsInterpretTime`."""
-    n = len(values)
-    if n == 0:
-        return {"t": [], "status": "invalid", "affected_rows": [], "reason": "unsupported", "date_conventions": []}
-
-    def _fallback(status: str, rows: list[int], reason: str = "unsupported") -> dict[str, Any]:
-        return {
-            "t": [float(i + 1) for i in range(n)],
-            "status": status,
-            "affected_rows": rows,
-            "reason": reason,
-            "date_conventions": [],
-        }
-
-    # Native Date / Datetime columns
-    if dtype is not None and (dtype == pl.Date or isinstance(dtype, pl.Datetime)):
-        epochs: list[float] = []
-        bad: list[int] = []
-        for idx, v in enumerate(values):
-            if v is None:
-                bad.append(idx)
-                epochs.append(math.nan)
-            elif isinstance(v, dt.datetime):
-                v_utc = v.astimezone(dt.timezone.utc) if v.tzinfo else v.replace(tzinfo=dt.timezone.utc)
-                epochs.append((v_utc - _EPOCH).total_seconds())
-            elif isinstance(v, dt.date):
-                v_utc = dt.datetime(v.year, v.month, v.day, tzinfo=dt.timezone.utc)
-                epochs.append((v_utc - _EPOCH).total_seconds())
-            else:
-                bad.append(idx)
-                epochs.append(math.nan)
-        if bad:
-            return _fallback("invalid", bad, "missing")
-        return {"t": epochs, "status": "date", "affected_rows": [], "reason": None, "date_conventions": []}
-
-    # Native numeric columns (including Decimal128)
-    if dtype is not None and (dtype.is_float() or dtype.is_integer() or isinstance(dtype, pl.Decimal)):
-        nums: list[float] = []
-        bad = []
-        for idx, v in enumerate(values):
-            if v is None:
-                bad.append(idx)
-                nums.append(math.nan)
-            else:
-                f = float(v)
-                if not math.isfinite(f):
-                    bad.append(idx)
-                nums.append(f)
-        if bad:
-            return _fallback("invalid", bad, "missing")
-        return {"t": nums, "status": "numeric", "affected_rows": [], "reason": None, "date_conventions": []}
-
-    # Text / Categorical / Enum values
-    texts: list[str | None] = [None if v is None else str(v).strip() for v in values]
-    bad_missing: list[int] = []
-    for idx, t in enumerate(texts):
-        if t is None or t == "" or t in _NONFINITE_STRS:
-            bad_missing.append(idx)
-    if bad_missing:
-        return _fallback("invalid", bad_missing, "missing")
-
-    non_null_texts = [t for t in texts if t is not None]
-    if all(_NUMBER_RE.match(t) is not None for t in non_null_texts):
-        nums_s: list[float] = []
-        bad_nf: list[int] = []
-        for idx, t in enumerate(non_null_texts):
-            try:
-                f = float(t)
-            except ValueError:
-                f = math.nan
-            if not math.isfinite(f):
-                bad_nf.append(idx)
-            nums_s.append(f)
-        if bad_nf:
-            return _fallback("invalid", bad_nf, "missing")
-
-        # Year.month ambiguity guard (e.g. "2001.1", "2001.10" where decimal order conflicts with calendar order)
-        if all(_YEAR_MONTH_RE.match(t) is not None for t in non_null_texts):
-            years_ym = [int(t.split(".")[0]) for t in non_null_texts]
-            months_ym = [int(t.split(".")[1]) for t in non_null_texts]
-            if all(y >= 1 and 1 <= m <= 12 for y, m in zip(years_ym, months_ym)):
-                order_idx = sorted(range(n), key=lambda k: (nums_s[k], k))
-                periods = [years_ym[k] * 12 + months_ym[k] for k in order_idx]
-                ordered_vals = [nums_s[k] for k in order_idx]
-                conflicts: set[int] = set()
-                for j in range(n - 1):
-                    pdiff = periods[j + 1] - periods[j]
-                    vdiff = ordered_vals[j + 1] - ordered_vals[j]
-                    if pdiff < 0 or (vdiff == 0.0 and pdiff != 0):
-                        conflicts.add(order_idx[j])
-                        conflicts.add(order_idx[j + 1])
-                if conflicts:
-                    return _fallback("ambiguous", sorted(conflicts), "yearMonth")
-        return {"t": nums_s, "status": "numeric", "affected_rows": [], "reason": None, "date_conventions": []}
-
-    # Strict date / datetime parsing
-    kinds = ["invalid"] * n
-    years = [0] * n
-    months = [0] * n
-    days = [0] * n
-    hours = [0] * n
-    minutes = [0] * n
-    seconds = [0.0] * n
-    offsets = [0] * n
-    has_zone = [False] * n
-    dmy_ok = [False] * n
-    mdy_ok = [False] * n
-    local_first = [0] * n
-    local_second = [0] * n
-
-    for idx, t in enumerate(non_null_texts):
-        m = _DATE_RE.match(t)
-        if not m:
-            if _is_short_date(t):
-                kinds[idx] = "ambiguous"
-            continue
-        date_txt = m.group(1)
-        seps = re.sub(r"[0-9]", "", date_txt)
-        if len(seps) != 2 or seps[0] != seps[1]:
-            continue
-        parts = re.split(r"[-/.]", date_txt)
-        hr = int(m.group(2)) if m.group(2) else 0
-        mn = int(m.group(3)) if m.group(3) else 0
-        sec = float((m.group(4) or "0") + (m.group(5) or "")) if m.group(4) else 0.0
-        if hr > 23 or mn > 59 or (not math.isfinite(sec)) or sec >= 60.0:
-            continue
-        zone = m.group(6) or ""
-        off_s = 0
-        if zone:
-            has_zone[idx] = True
-            if zone != "Z":
-                z_clean = zone.replace(":", "")
-                zh = int(z_clean[1:3])
-                zm = int(z_clean[3:5])
-                if zh > 23 or zm > 59:
-                    continue
-                off_s = (zh * 3600 + zm * 60) * (-1 if z_clean[0] == "-" else 1)
-        hours[idx], minutes[idx], seconds[idx], offsets[idx] = hr, mn, sec, off_s
-
-        if len(parts[0]) == 4:
-            yr, mo, dy = int(parts[0]), int(parts[1]), int(parts[2])
-            if _valid_gregorian_date(yr, mo, dy):
-                years[idx], months[idx], days[idx] = yr, mo, dy
-                kinds[idx] = "ymd"
-        else:
-            yr, p1, p2 = int(parts[2]), int(parts[0]), int(parts[1])
-            years[idx] = yr
-            local_first[idx], local_second[idx] = p1, p2
-            dmy_ok[idx] = _valid_gregorian_date(yr, p2, p1)
-            mdy_ok[idx] = _valid_gregorian_date(yr, p1, p2)
-            if dmy_ok[idx] or mdy_ok[idx]:
-                kinds[idx] = "local"
-
-    inconsistent: list[int] = []
-    local_indices = [i for i, k in enumerate(kinds) if k == "local"]
-    all_dmy = False
-    if local_indices:
-        all_dmy = all(dmy_ok[i] for i in local_indices)
-        all_mdy = all(mdy_ok[i] for i in local_indices)
-        if all_dmy ^ all_mdy:
-            for i in local_indices:
-                if all_dmy:
-                    days[i], months[i] = local_first[i], local_second[i]
-                else:
-                    months[i], days[i] = local_first[i], local_second[i]
-        else:
-            for i in local_indices:
-                kinds[i] = "ambiguous" if (all_dmy and all_mdy) else "invalid"
-            if not all_dmy and not all_mdy:
-                inconsistent = list(local_indices)
-
-    date_rows = [i for i, k in enumerate(kinds) if k in ("ymd", "local")]
-    if date_rows and any(has_zone[i] for i in date_rows) and not all(has_zone[i] for i in date_rows):
-        for i in date_rows:
-            kinds[i] = "ambiguous"
-
-    if inconsistent:
-        return _fallback("invalid", inconsistent, "inconsistent")
-    if any(k == "invalid" for k in kinds):
-        return _fallback("invalid", [i for i, k in enumerate(kinds) if k == "invalid"])
-    if any(k == "ambiguous" for k in kinds):
-        return _fallback("ambiguous", [i for i, k in enumerate(kinds) if k == "ambiguous"])
-
-    epochs_out: list[float] = []
-    bad_range: list[int] = []
-    for i in range(n):
-        ep = _utc_epoch_seconds(years[i], months[i], days[i], hours[i], minutes[i], seconds[i], offsets[i])
-        if (not math.isfinite(ep)) or ep < _LOWER_EPOCH or ep >= _UPPER_EPOCH:
-            bad_range.append(i)
-        epochs_out.append(ep)
-    if bad_range:
-        return _fallback("invalid", bad_range)
-
-    conventions: list[str] = []
-    if any(k == "ymd" for k in kinds):
-        conventions.append("ymd")
-    if local_indices:
-        conventions.append("dmy" if all_dmy else "mdy")
-
-    return {
-        "t": epochs_out,
-        "status": "date",
-        "affected_rows": [],
-        "reason": None,
-        "date_conventions": conventions,
-    }
-
-
-def _epoch_to_iso_utc(epoch_sec: float) -> str:
-    d = _EPOCH + dt.timedelta(seconds=epoch_sec)
-    if d.microsecond:
-        return d.strftime("%Y-%m-%dT%H:%M:%S.") + f"{d.microsecond:06d}".rstrip("0") + "Z"
-    return d.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _epoch_to_display_utc(epoch_sec: float) -> str:
-    d = _EPOCH + dt.timedelta(seconds=epoch_sec)
-    return d.strftime("%Y-%m-%d %H:%M:%S")
+    plot_width: jasp.QmlInt = Field(default=480, ge=100, le=2400)
+    plot_height: jasp.QmlInt = Field(default=320, ge=100, le=2400)
 
 
 # ── Complete Series Policy & Exact ACF / PACF / Bartlett Formulas ────────────
@@ -671,8 +357,8 @@ def prepare_time_series_step(
         end_exclusive = False
         if filter_by == "row":
             f_vals = [float(r) for r in row_nums]
-            r_start_u = unwrap_component_scalar(row_start_raw)
-            r_end_u = unwrap_component_scalar(row_end_raw)
+            r_start_u = jasp.qml.unwrap_component_scalar(row_start_raw)
+            r_end_u = jasp.qml.unwrap_component_scalar(row_end_raw)
             if r_start_u is None or r_start_u == "":
                 start_v = min(f_vals)
             else:
@@ -709,8 +395,8 @@ def prepare_time_series_step(
                             "or assign a numeric variable to Time."
                         ),
                     }
-                ts_u = unwrap_component_scalar(time_start_raw)
-                te_u = unwrap_component_scalar(time_end_raw)
+                ts_u = jasp.qml.unwrap_component_scalar(time_start_raw)
+                te_u = jasp.qml.unwrap_component_scalar(time_end_raw)
                 if ts_u is None or ts_u == "":
                     start_v = min(f_vals)
                 else:
@@ -788,8 +474,8 @@ def prepare_time_series_step(
             elif filter_by == "date":
                 err = (
                     "No observations have dates within the selected range. "
-                    f"The selected Time variable ranges from {_epoch_to_display_utc(min(f_vals))} to "
-                    f"{_epoch_to_display_utc(max(f_vals))} (UTC). "
+                    f"The selected Time variable ranges from {epoch_to_display_utc(min(f_vals))} to "
+                    f"{epoch_to_display_utc(max(f_vals))} (UTC). "
                     "Adjust the date limits, or choose Row number to filter spreadsheet rows."
                 )
             else:
@@ -950,7 +636,7 @@ def build_ts_plot_step(
             {
                 "_row_id": int(rid),
                 "step": idx,
-                "t": _epoch_to_iso_utc(tv) if is_date else float(tv),
+                "t": epoch_to_iso_utc(tv) if is_date else float(tv),
                 "y": float(yv),
             }
         )

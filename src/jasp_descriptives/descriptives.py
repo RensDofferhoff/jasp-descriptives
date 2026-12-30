@@ -8,7 +8,7 @@ from typing import Any, Literal, Sequence
 
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 import jasp
 import jasp_graphs as jg
@@ -58,42 +58,8 @@ from .stats import (
 VarMeasureType = Literal["scale", "ordinal", "nominal", "unstructured"]
 
 
-from ._common import unwrap_jasp_float, unwrap_qml as _unwrap_qml
-
-
-def _coerce_str_list(val: Any) -> list[str]:
-    v = _unwrap_qml(val)
-    if v is None:
-        return []
-    if isinstance(v, str):
-        return [v] if v else []
-    if isinstance(v, list):
-        out: list[str] = []
-        for item in v:
-            u = _unwrap_qml(item)
-            if isinstance(u, str) and u:
-                out.append(u)
-        return out
-    return []
-
-
-def _coerce_single_str(val: Any) -> str:
-    v = _unwrap_qml(val)
-    if v is None:
-        return ""
-    if isinstance(v, list):
-        return str(_unwrap_qml(v[0])) if v else ""
-    return str(v)
-
-
-def _normalize_ci_level(val: Any) -> Any:
-    if isinstance(val, (int, float)) and 1.0 < float(val) < 100.0:
-        return float(val) / 100.0
-    return val
-
-
 def _coerce_percentiles(val: Any) -> list[float]:
-    v = _unwrap_qml(val)
+    v = jasp.qml.unwrap_qml(val)
     if v is None:
         return []
     raw_items: list[Any]
@@ -122,231 +88,186 @@ def _coerce_percentiles(val: Any) -> list[float]:
     return out
 
 
-class DescriptivesOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
+class DescriptivesOptions(jasp.OptionsModel):
     # Input variables & split
-    variables: list[str] = jasp.Vars()
-    variables_types: list[str] = Field(default_factory=list, alias="variables.types")
-    split_by: str = jasp.Var(alias="splitBy", min_levels=2, max_levels=256)
-    transposed: bool = Field(default=False, alias="descriptivesTableTransposed")
-    statistics_values_are_group_midpoints: bool = Field(default=False, alias="statisticsValuesAreGroupMidpoints")
+    variables: jasp.QmlVars = jasp.Vars()
+    variables_types: jasp.QmlVars = Field(default_factory=list, alias="variables.types")
+    split_by: jasp.QmlVar = jasp.Var(min_levels=2, max_levels=256)
+    transposed: jasp.QmlBool = Field(default=False, alias="descriptivesTableTransposed")
+    statistics_values_are_group_midpoints: jasp.QmlBool = False
 
     # Sample size
-    valid: bool = True
-    missing: bool = True
+    valid: jasp.QmlBool = True
+    missing: jasp.QmlBool = True
 
     # Quantiles
-    quantiles_type: int = Field(default=7, ge=1, le=9, alias="quantilesType")
-    quartiles: bool = False
-    quantiles_for_equal_groups: bool = Field(default=False, alias="quantilesForEqualGroups")
-    quantiles_for_equal_groups_number: int = Field(default=4, ge=2, le=1000, alias="quantilesForEqualGroupsNumber")
-    percentiles: bool = False
-    percentile_values: list[float] = Field(default_factory=list, alias="percentileValues")
+    quantiles_type: jasp.QmlInt = Field(default=7, ge=1, le=9)
+    quartiles: jasp.QmlBool = False
+    quantiles_for_equal_groups: jasp.QmlBool = False
+    quantiles_for_equal_groups_number: jasp.QmlInt = Field(default=4, ge=2, le=1000)
+    percentiles: jasp.QmlBool = False
+    percentile_values: list[float] = Field(default_factory=list)
 
     # Central tendency
-    mode: bool = False
-    median: bool = False
-    mean_arithmetic: bool = Field(default=True, alias="meanArithmetic")
-    mean_geometric: bool = Field(default=False, alias="meanGeometric")
-    mean_harmonic: bool = Field(default=False, alias="meanHarmonic")
+    mode: jasp.QmlBool = False
+    median: jasp.QmlBool = False
+    mean_arithmetic: jasp.QmlBool = True
+    mean_geometric: jasp.QmlBool = False
+    mean_harmonic: jasp.QmlBool = False
 
     # Distribution
-    skewness: bool = False
-    kurtosis: bool = False
-    shapiro_wilk_test: bool = Field(default=False, alias="shapiroWilkTest")
-    sum: bool = False
+    skewness: jasp.QmlBool = False
+    kurtosis: jasp.QmlBool = False
+    shapiro_wilk_test: jasp.QmlBool = False
+    sum: jasp.QmlBool = False
 
     # Dispersion
-    sd: bool = True
-    coefficient_of_variation: bool = Field(default=False, alias="coefficientOfVariation")
-    mad: bool = False
-    mad_robust: bool = Field(default=False, alias="madRobust")
-    iqr: bool = False
-    variance: bool = False
-    range: bool = False
-    minimum: bool = True
-    maximum: bool = True
+    sd: jasp.QmlBool = True
+    coefficient_of_variation: jasp.QmlBool = False
+    mad: jasp.QmlBool = False
+    mad_robust: jasp.QmlBool = False
+    iqr: jasp.QmlBool = False
+    variance: jasp.QmlBool = False
+    range: jasp.QmlBool = False
+    minimum: jasp.QmlBool = True
+    maximum: jasp.QmlBool = True
 
     # Inference
-    se_mean: bool = Field(default=False, alias="seMean")
-    mean_ci: bool = Field(default=False, alias="meanCi")
-    mean_ci_level: float = Field(default=0.95, gt=0.0, lt=1.0, alias="meanCiLevel")
-    mean_ci_method: MeanCiMethod = Field(default="oneSampleTTest", alias="meanCiMethod")
-    sd_ci: bool = Field(default=False, alias="sdCi")
-    sd_ci_level: float = Field(default=0.95, gt=0.0, lt=1.0, alias="sdCiLevel")
-    sd_ci_method: SpreadCiMethod = Field(default="chiSquaredModel", alias="sdCiMethod")
-    variance_ci: bool = Field(default=False, alias="varianceCi")
-    variance_ci_level: float = Field(default=0.95, gt=0.0, lt=1.0, alias="varianceCiLevel")
-    variance_ci_method: SpreadCiMethod = Field(default="chiSquaredModel", alias="varianceCiMethod")
-    ci_bootstrap_samples: int = Field(default=1000, ge=1, le=50_000, alias="ciBootstrapSamples")
+    se_mean: jasp.QmlBool = False
+    mean_ci: jasp.QmlBool = False
+    mean_ci_level: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
+    mean_ci_method: MeanCiMethod = "oneSampleTTest"
+    sd_ci: jasp.QmlBool = False
+    sd_ci_level: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
+    sd_ci_method: SpreadCiMethod = "chiSquaredModel"
+    variance_ci: jasp.QmlBool = False
+    variance_ci_level: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
+    variance_ci_method: SpreadCiMethod = "chiSquaredModel"
+    ci_bootstrap_samples: jasp.QmlInt = Field(default=1000, ge=1, le=50_000)
 
     # Association matrices
-    covariance: bool = False
-    correlation: bool = False
-    association_matrix_use: AssociationUse = Field(default="everything", alias="associationMatrixUse")
+    covariance: jasp.QmlBool = False
+    correlation: jasp.QmlBool = False
+    association_matrix_use: AssociationUse = "everything"
 
     # Basic plots
-    distribution_plots: bool = Field(default=False, alias="distributionPlots")
-    correlation_plots: bool = Field(default=False, alias="correlationPlots")
-    dist_corr_density: bool = Field(default=False, alias="distributionAndCorrelationPlotDensity")
-    dist_corr_rug_marks: bool = Field(default=False, alias="distributionAndCorrelationPlotRugMarks")
+    distribution_plots: jasp.QmlBool = False
+    correlation_plots: jasp.QmlBool = False
+    dist_corr_density: jasp.QmlBool = Field(
+        default=False, alias="distributionAndCorrelationPlotDensity"
+    )
+    dist_corr_rug_marks: jasp.QmlBool = Field(
+        default=False, alias="distributionAndCorrelationPlotRugMarks"
+    )
     dist_corr_bin_width_type: Literal["sturges", "scott", "doane", "fd", "manual"] = Field(
         default="sturges", alias="distributionAndCorrelationPlotHistogramBinWidthType"
     )
-    dist_corr_manual_bins: int = Field(
-        default=30, ge=3, le=10_000, alias="distributionAndCorrelationPlotHistogramManualNumberOfBins"
+    dist_corr_manual_bins: jasp.QmlInt = Field(
+        default=30,
+        ge=3,
+        le=10_000,
+        alias="distributionAndCorrelationPlotHistogramManualNumberOfBins",
     )
-    interval_plot: bool = Field(default=False, alias="intervalPlot")
-    pie_chart: bool = Field(default=False, alias="pieChart")
-    dot_plot: bool = Field(default=False, alias="dotPlot")
-    qq_plot: bool = Field(default=False, alias="qqPlot")
-    qq_plot_ci: bool = Field(default=False, alias="qqPlotCi")
-    qq_plot_ci_level: float = Field(default=0.95, gt=0.0, lt=1.0, alias="qqPlotCiLevel")
+    interval_plot: jasp.QmlBool = False
+    pie_chart: jasp.QmlBool = False
+    dot_plot: jasp.QmlBool = False
+    qq_plot: jasp.QmlBool = False
+    qq_plot_ci: jasp.QmlBool = False
+    qq_plot_ci_level: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
 
     # Categorical plots
-    pareto_plot: bool = Field(default=False, alias="paretoPlot")
-    pareto_plot_rule: bool = Field(default=False, alias="paretoPlotRule")
-    pareto_plot_rule_ci: float = Field(default=0.80, gt=0.0, lt=1.0, alias="paretoPlotRuleCi")
-    pareto_shift_accumulation_line: bool = Field(default=False, alias="paretoShiftAccumulationLine")
-    pareto_plot_tilt_x_axis_labels: bool = Field(default=False, alias="paretoPlotTiltXAxisLabels")
-    pareto_add_count_variable: str = Field(default="", alias="paretoAddCountVariable")
-    likert_plot: bool = Field(default=False, alias="likertPlot")
-    likert_plot_assume_same_level: bool = Field(default=False, alias="likertPlotAssumeVariablesSameLevel")
+    pareto_plot: jasp.QmlBool = False
+    pareto_plot_rule: jasp.QmlBool = False
+    pareto_plot_rule_ci: jasp.QmlCI = Field(default=0.80, gt=0.0, lt=1.0)
+    pareto_shift_accumulation_line: jasp.QmlBool = False
+    pareto_plot_tilt_x_axis_labels: jasp.QmlBool = False
+    pareto_add_count_variable: jasp.QmlVar = ""
+    likert_plot: jasp.QmlBool = False
+    likert_plot_assume_same_level: jasp.QmlBool = Field(
+        default=False, alias="likertPlotAssumeVariablesSameLevel"
+    )
     likert_plot_font_size: Literal["normal", "small", "medium", "large"] = Field(
         default="normal", alias="likertPlotAdjustableFontSize"
     )
 
     # Customizable plots
-    color_palette: str = Field(default="colorblind", alias="colorPalette")
-    box_plot: bool = Field(default=False, alias="boxPlot")
-    box_plot_box: bool = Field(default=True, alias="boxPlotBoxPlot")
-    box_plot_violin: bool = Field(default=False, alias="boxPlotViolin")
-    box_plot_jitter: bool = Field(default=False, alias="boxPlotJitter")
-    box_plot_color_palette: bool = Field(default=False, alias="boxPlotColourPalette")
-    box_plot_outlier_label: bool = Field(default=False, alias="boxPlotOutlierLabel")
+    color_palette: jasp.QmlStr = "colorblind"
+    box_plot: jasp.QmlBool = False
+    box_plot_box: jasp.QmlBool = Field(default=True, alias="boxPlotBoxPlot")
+    box_plot_violin: jasp.QmlBool = False
+    box_plot_jitter: jasp.QmlBool = False
+    box_plot_color_palette: jasp.QmlBool = Field(default=False, alias="boxPlotColourPalette")
+    box_plot_outlier_label: jasp.QmlBool = False
 
-    scatter_plot: bool = Field(default=False, alias="scatterPlot")
+    scatter_plot: jasp.QmlBool = False
     scatter_plot_above: Literal["density", "histogram", "none"] = Field(
         default="density", alias="scatterPlotGraphTypeAbove"
     )
     scatter_plot_right: Literal["density", "histogram", "none"] = Field(
         default="density", alias="scatterPlotGraphTypeRight"
     )
-    scatter_plot_regression: bool = Field(default=True, alias="scatterPlotRegressionLine")
+    scatter_plot_regression: jasp.QmlBool = Field(
+        default=True, alias="scatterPlotRegressionLine"
+    )
     scatter_plot_regression_type: Literal["linear", "smooth"] = Field(
         default="linear", alias="scatterPlotRegressionLineType"
     )
-    scatter_plot_regression_ci: bool = Field(default=True, alias="scatterPlotRegressionLineCi")
-    scatter_plot_regression_ci_level: float = Field(
+    scatter_plot_regression_ci: jasp.QmlBool = Field(
+        default=True, alias="scatterPlotRegressionLineCi"
+    )
+    scatter_plot_regression_ci_level: jasp.QmlCI = Field(
         default=0.95, gt=0.0, lt=1.0, alias="scatterPlotRegressionLineCiLevel"
     )
-    scatter_plot_legend: bool = Field(default=True, alias="scatterPlotLegend")
+    scatter_plot_legend: jasp.QmlBool = True
 
-    density_plot: bool = Field(default=False, alias="densityPlot")
-    density_plot_separate: str = Field(default="", alias="densityPlotSeparate")
-    density_plot_type: Literal["density", "histogram"] = Field(default="density", alias="densityPlotType")
-    custom_histogram_position: Literal["stack", "identity", "dodge"] = Field(
-        default="stack", alias="customHistogramPosition"
-    )
-    density_plot_categorical_type: Literal["count", "prop", "condProp"] = Field(
-        default="count", alias="densityPlotCategoricalType"
-    )
-    density_plot_transparency: float = Field(default=20.0, ge=0.0, le=100.0, alias="densityPlotTransparency")
+    density_plot: jasp.QmlBool = False
+    density_plot_separate: jasp.QmlVar = ""
+    density_plot_type: Literal["density", "histogram"] = "density"
+    custom_histogram_position: Literal["stack", "identity", "dodge"] = "stack"
+    density_plot_categorical_type: Literal["count", "prop", "condProp"] = "count"
+    density_plot_transparency: jasp.QmlFloat = Field(default=20.0, ge=0.0, le=100.0)
 
-    heatmap_plot: bool = Field(default=False, alias="heatmapPlot")
-    heatmap_horizontal_axis: str = jasp.Var(alias="heatmapHorizontalAxis", min_levels=2)
-    heatmap_vertical_axis: str = jasp.Var(alias="heatmapVerticalAxis", min_levels=2)
-    heatmap_tile_ratio: float = Field(default=1.0, gt=0.0, alias="heatmapTileWidthHeightRatio")
-    heatmap_display_value: bool = Field(default=False, alias="heatmapDisplayValue")
+    heatmap_plot: jasp.QmlBool = False
+    heatmap_horizontal_axis: jasp.QmlVar = jasp.Var(min_levels=2)
+    heatmap_vertical_axis: jasp.QmlVar = jasp.Var(min_levels=2)
+    heatmap_tile_ratio: jasp.QmlFloat = Field(
+        default=1.0, gt=0.0, alias="heatmapTileWidthHeightRatio"
+    )
+    heatmap_display_value: jasp.QmlBool = False
     heatmap_stat_continuous: Literal["mean", "median", "identity", "length"] = Field(
         default="mean", alias="heatmapStatisticContinuous"
     )
     heatmap_stat_discrete: Literal["mode", "identity", "length"] = Field(
         default="mode", alias="heatmapStatisticDiscrete"
     )
-    heatmap_text_rel_size: float = Field(default=1.0, gt=0.0, alias="heatmapDisplayValueRelativeTextSize")
-    heatmap_legend: bool = Field(default=False, alias="heatmapLegend")
+    heatmap_text_rel_size: jasp.QmlFloat = Field(
+        default=1.0, gt=0.0, alias="heatmapDisplayValueRelativeTextSize"
+    )
+    heatmap_legend: jasp.QmlBool = False
 
     # Additional tables
-    frequency_tables: bool = Field(default=False, alias="frequencyTables")
-    frequency_tables_max_distinct: int = Field(
+    frequency_tables: jasp.QmlBool = False
+    frequency_tables_max_distinct: jasp.QmlInt = Field(
         default=10, ge=1, le=200, alias="frequencyTablesMaximumDistinctValues"
     )
-    stem_and_leaf: bool = Field(default=False, alias="stemAndLeaf")
-    stem_and_leaf_scale: float = Field(default=1.0, gt=0.0, le=200.0, alias="stemAndLeafScale")
+    stem_and_leaf: jasp.QmlBool = False
+    stem_and_leaf_scale: jasp.QmlFloat = Field(default=1.0, gt=0.0, le=200.0)
 
     # Wrapper plot sizing options (matching R descriptivesWrapper.R)
-    plot_width: int = Field(default=480, ge=100, le=2400, alias="plotWidth")
-    plot_height: int = Field(default=320, ge=100, le=2400, alias="plotHeight")
+    plot_width: jasp.QmlInt = Field(default=480, ge=100, le=2400)
+    plot_height: jasp.QmlInt = Field(default=320, ge=100, le=2400)
 
     @model_validator(mode="before")
     @classmethod
-    def _coerce_qml_envelope(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        out = unwrap_jasp_float(dict(data))
-        raw_vars = out.get("variables")
-        if (
-            isinstance(raw_vars, dict)
-            and "types" in raw_vars
-            and "variables.types" not in out
-            and "variables_types" not in out
-        ):
-            t_raw = raw_vars.get("types")
-            if isinstance(t_raw, list):
-                out["variables.types"] = [str(t) for t in t_raw]
-            elif isinstance(t_raw, str):
-                out["variables.types"] = [t_raw]
-        # Back-compat alias `mean` -> `meanArithmetic`
-        if "mean" in out and "meanArithmetic" not in out and "mean_arithmetic" not in out:
-            out["meanArithmetic"] = out["mean"]
-        return out
-
-    @field_validator("variables", "variables_types", mode="before")
-    @classmethod
-    def _v_str_list(cls, v: Any) -> list[str]:
-        return _coerce_str_list(v)
-
-    @field_validator(
-        "split_by",
-        "pareto_add_count_variable",
-        "density_plot_separate",
-        "heatmap_horizontal_axis",
-        "heatmap_vertical_axis",
-        mode="before",
-    )
-    @classmethod
-    def _v_single_str(cls, v: Any) -> str:
-        return _coerce_single_str(v)
+    def _back_compat_mean_alias(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "mean" in data and "meanArithmetic" not in data and "mean_arithmetic" not in data:
+            return {**data, "meanArithmetic": data["mean"]}
+        return data
 
     @field_validator("percentile_values", mode="before")
     @classmethod
     def _v_percentiles(cls, v: Any) -> list[float]:
         return _coerce_percentiles(v)
-
-    @field_validator("quantiles_type", mode="before")
-    @classmethod
-    def _v_qtype(cls, v: Any) -> Any:
-        return int(v) if v is not None else 7
-
-    @field_validator("dist_corr_manual_bins", mode="before")
-    @classmethod
-    def _v_manual_bins(cls, v: Any) -> Any:
-        return int(round(float(v))) if v is not None else 30
-
-    @field_validator(
-        "mean_ci_level",
-        "sd_ci_level",
-        "variance_ci_level",
-        "qq_plot_ci_level",
-        "pareto_plot_rule_ci",
-        "scatter_plot_regression_ci_level",
-        mode="before",
-    )
-    @classmethod
-    def _v_ci_level(cls, v: Any) -> Any:
-        return _normalize_ci_level(v)
 
 
 # ── Helpers for Column Types, Split Levels, and Series Extraction ────────────

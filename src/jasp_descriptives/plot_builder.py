@@ -10,39 +10,42 @@ from typing import Any, Literal, Sequence
 import altair as alt
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ModelWrapValidatorHandler, model_validator
 from scipy import stats as sp_stats
 
 import jasp
 import jasp_graphs as jg
-from jasp_stats import r_quantile
-
-from ._common import (
-    coerce_bool,
+from jasp import safe_slug_id
+from jasp.qml import (
     coerce_float,
     coerce_int,
     coerce_optional_float,
     coerce_single_str,
     coerce_str_list,
-    discrete_color_scale,
-    epoch_seconds_to_iso_utc,
     extract_qml_types,
-    fit_smoother_1d,
+    unwrap_component_scalar,
+    unwrap_jasp_float,
+)
+from jasp.time import (
+    epoch_seconds_to_iso_utc,
     is_numeric_column,
     is_temporal_column,
+    series_to_epoch_seconds,
+    series_to_numeric_float,
+    series_to_str_list,
+)
+from jasp_stats import r_quantile
+
+from ._common import (
+    discrete_color_scale,
+    fit_smoother_1d,
     ordered_levels_for_col,
     parse_csv_str_list,
     parse_r_numeric_vec,
     resolve_continuous_scheme,
     resolve_discrete_palette,
-    safe_slug_id,
     sanitize_css_color,
-    series_to_epoch_seconds,
-    series_to_numeric_float,
-    series_to_str_list,
     strip_selection_params,
-    unwrap_component_scalar,
-    unwrap_jasp_float,
 )
 from .stats import fft_gaussian_kde, safe_mean, safe_std
 
@@ -77,381 +80,379 @@ def _coerce_component_rows(raw: Any) -> list[dict[str, Any]]:
 # ── Tab Specification Model (1:1 parity with jaspPlotBuilderWrapper.R) ───────
 
 
-class PlotBuilderTabSpec(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
+class PlotBuilderTabSpec(jasp.OptionsModel):
     # UI-only tab identity (STRIPPED before hashing into @jasp.step CAS key!)
-    value: str = "Plot 1"
+    value: jasp.QmlStr = "Plot 1"
 
     # Design mode
-    isRM: str = "noRM"
-    deleteNAListwise: bool = True
+    isRM: jasp.QmlStr = "noRM"
+    deleteNAListwise: jasp.QmlBool = True
 
     # Non-RM variable assignments
-    variableXPlotBuilder: str = jasp.Var(min_levels=2)
-    variableYPlotBuilder: str = jasp.Var()
-    variableColorPlotBuilder: str = jasp.Var(min_levels=2)
-    columnsvariableSplitPlotBuilder: str = ""
-    rowsvariableSplitPlotBuilder: str = ""
-    gridVariablePlotBuilder: str = ""
-    variableXPlotBuilder_types: list[str] = Field(default_factory=list, alias="variableXPlotBuilder.types")
-    variableYPlotBuilder_types: list[str] = Field(default_factory=list, alias="variableYPlotBuilder.types")
-    variableColorPlotBuilder_types: list[str] = Field(default_factory=list, alias="variableColorPlotBuilder.types")
+    variableXPlotBuilder: jasp.QmlVar = jasp.Var(min_levels=2)
+    variableYPlotBuilder: jasp.QmlVar = jasp.Var()
+    variableColorPlotBuilder: jasp.QmlVar = jasp.Var(min_levels=2)
+    columnsvariableSplitPlotBuilder: jasp.QmlVar = ""
+    rowsvariableSplitPlotBuilder: jasp.QmlVar = ""
+    gridVariablePlotBuilder: jasp.QmlVar = ""
+    variableXPlotBuilder_types: jasp.QmlVars = Field(default_factory=list, alias="variableXPlotBuilder.types")
+    variableYPlotBuilder_types: jasp.QmlVars = Field(default_factory=list, alias="variableYPlotBuilder.types")
+    variableColorPlotBuilder_types: jasp.QmlVars = Field(default_factory=list, alias="variableColorPlotBuilder.types")
 
     # RM variable assignments
     repeatedMeasuresFactors: list[dict[str, Any]] = Field(default_factory=list)
-    repeatedMeasuresCells: list[str] = Field(default_factory=list)
-    betweenSubjectFactors: list[str] = jasp.Vars(min_levels=2)
-    covariates: list[str] = jasp.Vars(min_numeric_levels=2)
-    xVarRM: str = ""
-    groupVarRM: str = ""
-    colSplitRM: str = ""
-    rowSplitRM: str = ""
-    gridVarRM: str = ""
+    repeatedMeasuresCells: jasp.QmlVars = Field(default_factory=list)
+    betweenSubjectFactors: jasp.QmlVars = jasp.Vars(min_levels=2)
+    covariates: jasp.QmlVars = jasp.Vars(min_numeric_levels=2)
+    xVarRM: jasp.QmlStr = ""
+    groupVarRM: jasp.QmlStr = ""
+    colSplitRM: jasp.QmlStr = ""
+    rowSplitRM: jasp.QmlStr = ""
+    gridVarRM: jasp.QmlStr = ""
 
     # Individual data points
-    addDataPoint: bool = False
-    pointsizePlotBuilder: float = 3.0
-    sizeByVariable: bool = False
-    sizeVariablePlotBuilder: str = ""
-    pointSizeMin: float = 1.0
-    pointSizeMax: float = 4.0
-    shapebyVariable: bool = False
-    pointShapeVariable: str = ""
-    jitterhPlotBuilder: float = 0.3
-    jitterwPlotBuilder: float = 0.3
-    alphaPlotBuilder: float = 0.5
-    pointDodgePlotBuilder: float = 0.8
-    blackOutlineDataPoint: bool = False
-    whiteBorder: bool = False
-    emptyCircles: bool = False
+    addDataPoint: jasp.QmlBool = False
+    pointsizePlotBuilder: jasp.QmlFloat = 3.0
+    sizeByVariable: jasp.QmlBool = False
+    sizeVariablePlotBuilder: jasp.QmlVar = ""
+    pointSizeMin: jasp.QmlFloat = 1.0
+    pointSizeMax: jasp.QmlFloat = 4.0
+    shapebyVariable: jasp.QmlBool = False
+    pointShapeVariable: jasp.QmlVar = ""
+    jitterhPlotBuilder: jasp.QmlFloat = 0.3
+    jitterwPlotBuilder: jasp.QmlFloat = 0.3
+    alphaPlotBuilder: jasp.QmlFloat = 0.5
+    pointDodgePlotBuilder: jasp.QmlFloat = 0.8
+    blackOutlineDataPoint: jasp.QmlBool = False
+    whiteBorder: jasp.QmlBool = False
+    emptyCircles: jasp.QmlBool = False
 
     # Ellipse & RM connecting lines
-    addStatEllipse: bool = False
-    ellipseType: str = "t"
-    fillEllipse: float = 0.2
-    levelEllipse: float = 0.95
-    connectRMPlotBuilder: bool = False
-    lineRMtransparency: float = 0.5
-    lineRMsize: float = 0.5
+    addStatEllipse: jasp.QmlBool = False
+    ellipseType: jasp.QmlStr = "t"
+    fillEllipse: jasp.QmlFloat = 0.2
+    levelEllipse: jasp.QmlFloat = 0.95
+    connectRMPlotBuilder: jasp.QmlBool = False
+    lineRMtransparency: jasp.QmlFloat = 0.5
+    lineRMsize: jasp.QmlFloat = 0.5
 
     # Histogram & Density
-    addHistogram: bool = False
-    binsPlotBuilder: float = 30.0
-    alphaHistogramPlotBuilder: float = 0.8
-    blackHistogramOutline: bool = False
-    addDensity: bool = False
-    densityOverlayMode: str = "count"
-    alphaDensityPlotBuilder: float = 0.8
-    lineWidthDensity: float = 0.8
-    blackDensityOutline: bool = False
+    addHistogram: jasp.QmlBool = False
+    binsPlotBuilder: jasp.QmlFloat = 30.0
+    alphaHistogramPlotBuilder: jasp.QmlFloat = 0.8
+    blackHistogramOutline: jasp.QmlBool = False
+    addDensity: jasp.QmlBool = False
+    densityOverlayMode: jasp.QmlStr = "count"
+    alphaDensityPlotBuilder: jasp.QmlFloat = 0.8
+    lineWidthDensity: jasp.QmlFloat = 0.8
+    blackDensityOutline: jasp.QmlBool = False
 
     # Boxplot & Violin
-    addBoxplot: bool = False
-    dodgeBoxplotPlotBuilder: float = 0.8
-    alphaBoxplotPlotBuilder: float = 0.8
-    widthBoxplotPlotBuilder: float = 0.6
-    widthLineBoxplotPlotBuilder: float = 0.8
-    widthWhiskersPlotBuilder: float = 0.3
-    outlierBoxplotPlotBuilder: bool = False
-    outlierSizeBoxplotPlotBuilder: float = 1.0
-    outlierCoefBoxplotPlotBuilder: float = 1.5
-    blackOutlineBoxplot: bool = True
-    whiteOutlineBoxplot: bool = False
+    addBoxplot: jasp.QmlBool = False
+    dodgeBoxplotPlotBuilder: jasp.QmlFloat = 0.8
+    alphaBoxplotPlotBuilder: jasp.QmlFloat = 0.8
+    widthBoxplotPlotBuilder: jasp.QmlFloat = 0.6
+    widthLineBoxplotPlotBuilder: jasp.QmlFloat = 0.8
+    widthWhiskersPlotBuilder: jasp.QmlFloat = 0.3
+    outlierBoxplotPlotBuilder: jasp.QmlBool = False
+    outlierSizeBoxplotPlotBuilder: jasp.QmlFloat = 1.0
+    outlierCoefBoxplotPlotBuilder: jasp.QmlFloat = 1.5
+    blackOutlineBoxplot: jasp.QmlBool = True
+    whiteOutlineBoxplot: jasp.QmlBool = False
 
-    addViolin: bool = False
-    drawQuantilesViolinPlotBuilder: str = "0.25, 0.5, 0.75"
-    alphaViolinPlotBuilder: float = 0.8
-    dodgeViolinPlotBuilder: float = 0.8
-    linewidthViolinPlotBuilder: float = 0.8
-    trimViolinPlotBuilder: bool = False
-    scaleViolinPlotBuilder: str = "width"
-    blackOutlineViolin: bool = False
-    whiteOutlineViolin: bool = False
+    addViolin: jasp.QmlBool = False
+    drawQuantilesViolinPlotBuilder: jasp.QmlStr = "0.25, 0.5, 0.75"
+    alphaViolinPlotBuilder: jasp.QmlFloat = 0.8
+    dodgeViolinPlotBuilder: jasp.QmlFloat = 0.8
+    linewidthViolinPlotBuilder: jasp.QmlFloat = 0.8
+    trimViolinPlotBuilder: jasp.QmlBool = False
+    scaleViolinPlotBuilder: jasp.QmlStr = "width"
+    blackOutlineViolin: jasp.QmlBool = False
+    whiteOutlineViolin: jasp.QmlBool = False
 
     # Count geometries
-    addCountBar: bool = False
-    dodgeCountBar: float = 0.8
-    barwidthCountBar: float = 0.8
-    alphaCountBar: float = 1.0
-    addCountDash: bool = False
-    dodgeCountDash: float = 0.8
-    linewidthCountDash: float = 1.0
-    dashwidthCountDash: float = 0.8
-    alphaCountDash: float = 1.0
-    blackOutlineCountDash: bool = False
-    addCountLine: bool = False
-    dodgeCountLine: float = 0.8
-    linewidthCountLine: float = 1.0
-    alphaCountLine: float = 1.0
-    blackOutlineCountLine: bool = False
-    addCountArea: bool = False
-    dodgeCountArea: float = 0.8
-    alphaCountArea: float = 1.0
-    addCountDot: bool = False
-    dodgeCountDot: float = 0.8
-    sizeCountDot: float = 5.0
-    alphaCountDot: float = 1.0
-    blackOutlineCountDot: bool = False
-    whiteOutlineCountDot: bool = False
-    addCountValue: bool = False
-    fontsizeCountValue: float = 14.0
-    accuracyCountValue: float = 0.1
-    alphaCountValue: float = 1.0
-    hjustCountValue: float = 0.5
-    vjustCountValue: float = -0.5
-    blackOutlineCountValue: bool = False
+    addCountBar: jasp.QmlBool = False
+    dodgeCountBar: jasp.QmlFloat = 0.8
+    barwidthCountBar: jasp.QmlFloat = 0.8
+    alphaCountBar: jasp.QmlFloat = 1.0
+    addCountDash: jasp.QmlBool = False
+    dodgeCountDash: jasp.QmlFloat = 0.8
+    linewidthCountDash: jasp.QmlFloat = 1.0
+    dashwidthCountDash: jasp.QmlFloat = 0.8
+    alphaCountDash: jasp.QmlFloat = 1.0
+    blackOutlineCountDash: jasp.QmlBool = False
+    addCountLine: jasp.QmlBool = False
+    dodgeCountLine: jasp.QmlFloat = 0.8
+    linewidthCountLine: jasp.QmlFloat = 1.0
+    alphaCountLine: jasp.QmlFloat = 1.0
+    blackOutlineCountLine: jasp.QmlBool = False
+    addCountArea: jasp.QmlBool = False
+    dodgeCountArea: jasp.QmlFloat = 0.8
+    alphaCountArea: jasp.QmlFloat = 1.0
+    addCountDot: jasp.QmlBool = False
+    dodgeCountDot: jasp.QmlFloat = 0.8
+    sizeCountDot: jasp.QmlFloat = 5.0
+    alphaCountDot: jasp.QmlFloat = 1.0
+    blackOutlineCountDot: jasp.QmlBool = False
+    whiteOutlineCountDot: jasp.QmlBool = False
+    addCountValue: jasp.QmlBool = False
+    fontsizeCountValue: jasp.QmlFloat = 14.0
+    accuracyCountValue: jasp.QmlFloat = 0.1
+    alphaCountValue: jasp.QmlFloat = 1.0
+    hjustCountValue: jasp.QmlFloat = 0.5
+    vjustCountValue: jasp.QmlFloat = -0.5
+    blackOutlineCountValue: jasp.QmlBool = False
 
     # Sum geometries
-    addSumBar: bool = False
-    dodgeSumBar: float = 0.8
-    widthSumBar: float = 0.8
-    alphaSumBar: float = 1.0
-    addSumDash: bool = False
-    dodgeSumDash: float = 0.8
-    widthSumDash: float = 0.8
-    linewidthSumDash: float = 1.0
-    alphaSumDash: float = 1.0
-    blackOutlineSumDash: bool = False
-    addSumLine: bool = False
-    dodgeSumLine: float = 0.8
-    linewidthSumLine: float = 0.5
-    alphaSumLine: float = 1.0
-    blackOutlineSumLine: bool = False
-    addSumArea: bool = False
-    dodgeSumArea: float = 0.8
-    linewidthSumArea: float = 0.5
-    alphaSumArea: float = 1.0
-    addSumDot: bool = False
-    dodgeSumDot: float = 0.8
-    sizeSumDot: float = 5.0
-    alphaSumDot: float = 1.0
-    blackOutlineSumDot: bool = False
-    whiteOutlineSumDot: bool = False
-    addSumValue: bool = False
-    fontsizeSumValue: float = 14.0
-    accuracySumValue: float = 0.1
-    alphaSumValue: float = 1.0
-    hjustSumValue: float = 0.5
-    vjustSumValue: float = -0.5
-    blackOutlineSumValue: bool = False
+    addSumBar: jasp.QmlBool = False
+    dodgeSumBar: jasp.QmlFloat = 0.8
+    widthSumBar: jasp.QmlFloat = 0.8
+    alphaSumBar: jasp.QmlFloat = 1.0
+    addSumDash: jasp.QmlBool = False
+    dodgeSumDash: jasp.QmlFloat = 0.8
+    widthSumDash: jasp.QmlFloat = 0.8
+    linewidthSumDash: jasp.QmlFloat = 1.0
+    alphaSumDash: jasp.QmlFloat = 1.0
+    blackOutlineSumDash: jasp.QmlBool = False
+    addSumLine: jasp.QmlBool = False
+    dodgeSumLine: jasp.QmlFloat = 0.8
+    linewidthSumLine: jasp.QmlFloat = 0.5
+    alphaSumLine: jasp.QmlFloat = 1.0
+    blackOutlineSumLine: jasp.QmlBool = False
+    addSumArea: jasp.QmlBool = False
+    dodgeSumArea: jasp.QmlFloat = 0.8
+    linewidthSumArea: jasp.QmlFloat = 0.5
+    alphaSumArea: jasp.QmlFloat = 1.0
+    addSumDot: jasp.QmlBool = False
+    dodgeSumDot: jasp.QmlFloat = 0.8
+    sizeSumDot: jasp.QmlFloat = 5.0
+    alphaSumDot: jasp.QmlFloat = 1.0
+    blackOutlineSumDot: jasp.QmlBool = False
+    whiteOutlineSumDot: jasp.QmlBool = False
+    addSumValue: jasp.QmlBool = False
+    fontsizeSumValue: jasp.QmlFloat = 14.0
+    accuracySumValue: jasp.QmlFloat = 0.1
+    alphaSumValue: jasp.QmlFloat = 1.0
+    hjustSumValue: jasp.QmlFloat = 0.5
+    vjustSumValue: jasp.QmlFloat = -0.5
+    blackOutlineSumValue: jasp.QmlBool = False
 
     # Proportions
-    propMode: str = "absolute"
-    addBarStack: bool = False
-    reverseBarStack: bool = False
-    alphaBarStack: float = 0.8
-    addAreaStack: bool = False
-    reverseAreaStack: bool = False
-    alphaAreaStack: float = 0.4
-    linewidthAreaStack: float = 0.25
-    replaceNaAreaStack: bool = False
+    propMode: jasp.QmlStr = "absolute"
+    addBarStack: jasp.QmlBool = False
+    reverseBarStack: jasp.QmlBool = False
+    alphaBarStack: jasp.QmlFloat = 0.8
+    addAreaStack: jasp.QmlBool = False
+    reverseAreaStack: jasp.QmlBool = False
+    alphaAreaStack: jasp.QmlFloat = 0.4
+    linewidthAreaStack: jasp.QmlFloat = 0.25
+    replaceNaAreaStack: jasp.QmlBool = False
 
     # Mean geometries
-    addMeanBar: bool = False
-    dodgeMeanBar: float = 0.8
-    widthMeanBar: float = 0.8
-    alphaMeanBar: float = 1.0
-    addMeanDash: bool = False
-    dodgeMeanDash: float = 0.8
-    dashwidthMeanDash: float = 0.8
-    linewidthMeanDash: float = 1.0
-    alphaMeanDash: float = 1.0
-    blackOutlineMeanDash: bool = False
-    addMeanLine: bool = False
-    dodgeMeanLine: float = 0.8
-    linewidthMeanLine: float = 1.0
-    alphaMeanLine: float = 1.0
-    blackOutlineMeanLine: bool = False
-    addMeanArea: bool = False
-    dodgeMeanArea: float = 0.8
-    linewidthMeanArea: float = 1.0
-    alphaMeanArea: float = 1.0
-    addMeanDot: bool = False
-    dodgeMeanDot: float = 0.8
-    sizeMeanDot: float = 5.0
-    alphaMeanDot: float = 1.0
-    blackOutlineMeanDot: bool = False
-    whiteOutlineMeanDot: bool = False
-    addMeanValue: bool = False
-    dodgeMeanValue: float = 0.8
-    fontsizeMeanValue: float = 14.0
-    accuracyMeanValue: float = 0.1
-    alphaMeanValue: float = 1.0
-    hjustMeanValue: float = 0.5
-    vjustMeanValue: float = -0.5
-    blackOutlineMeanValue: bool = False
+    addMeanBar: jasp.QmlBool = False
+    dodgeMeanBar: jasp.QmlFloat = 0.8
+    widthMeanBar: jasp.QmlFloat = 0.8
+    alphaMeanBar: jasp.QmlFloat = 1.0
+    addMeanDash: jasp.QmlBool = False
+    dodgeMeanDash: jasp.QmlFloat = 0.8
+    dashwidthMeanDash: jasp.QmlFloat = 0.8
+    linewidthMeanDash: jasp.QmlFloat = 1.0
+    alphaMeanDash: jasp.QmlFloat = 1.0
+    blackOutlineMeanDash: jasp.QmlBool = False
+    addMeanLine: jasp.QmlBool = False
+    dodgeMeanLine: jasp.QmlFloat = 0.8
+    linewidthMeanLine: jasp.QmlFloat = 1.0
+    alphaMeanLine: jasp.QmlFloat = 1.0
+    blackOutlineMeanLine: jasp.QmlBool = False
+    addMeanArea: jasp.QmlBool = False
+    dodgeMeanArea: jasp.QmlFloat = 0.8
+    linewidthMeanArea: jasp.QmlFloat = 1.0
+    alphaMeanArea: jasp.QmlFloat = 1.0
+    addMeanDot: jasp.QmlBool = False
+    dodgeMeanDot: jasp.QmlFloat = 0.8
+    sizeMeanDot: jasp.QmlFloat = 5.0
+    alphaMeanDot: jasp.QmlFloat = 1.0
+    blackOutlineMeanDot: jasp.QmlBool = False
+    whiteOutlineMeanDot: jasp.QmlBool = False
+    addMeanValue: jasp.QmlBool = False
+    dodgeMeanValue: jasp.QmlFloat = 0.8
+    fontsizeMeanValue: jasp.QmlFloat = 14.0
+    accuracyMeanValue: jasp.QmlFloat = 0.1
+    alphaMeanValue: jasp.QmlFloat = 1.0
+    hjustMeanValue: jasp.QmlFloat = 0.5
+    vjustMeanValue: jasp.QmlFloat = -0.5
+    blackOutlineMeanValue: jasp.QmlBool = False
 
     # Median geometries
-    addMedianBar: bool = False
-    dodgeMedianBar: float = 0.8
-    widthMedianBar: float = 0.8
-    alphaMedianBar: float = 1.0
-    addMedianDash: bool = False
-    dodgeMedianDash: float = 0.8
-    dashwidthMedianDash: float = 0.8
-    linewidthMedianDash: float = 1.0
-    alphaMedianDash: float = 1.0
-    blackOutlineMedianDash: bool = False
-    addMedianLine: bool = False
-    dodgeMedianLine: float = 0.8
-    linewidthMedianLine: float = 1.0
-    alphaMedianLine: float = 1.0
-    blackOutlineMedianLine: bool = False
-    addMedianArea: bool = False
-    dodgeMedianArea: float = 0.8
-    linewidthMedianArea: float = 1.0
-    alphaMedianArea: float = 1.0
-    addMedianDot: bool = False
-    dodgeMedianDot: float = 0.8
-    sizeMedianDot: float = 5.0
-    alphaMedianDot: float = 1.0
-    blackOutlineMedianDot: bool = False
-    whiteOutlineMedianDot: bool = False
-    addMedianValue: bool = False
-    fontsizeMedianValue: float = 14.0
-    accuracyMedianValue: float = 0.1
-    alphaMedianValue: float = 1.0
-    hjustMedianValue: float = 0.5
-    vjustMedianValue: float = -0.5
-    blackOutlineMedianValue: bool = False
+    addMedianBar: jasp.QmlBool = False
+    dodgeMedianBar: jasp.QmlFloat = 0.8
+    widthMedianBar: jasp.QmlFloat = 0.8
+    alphaMedianBar: jasp.QmlFloat = 1.0
+    addMedianDash: jasp.QmlBool = False
+    dodgeMedianDash: jasp.QmlFloat = 0.8
+    dashwidthMedianDash: jasp.QmlFloat = 0.8
+    linewidthMedianDash: jasp.QmlFloat = 1.0
+    alphaMedianDash: jasp.QmlFloat = 1.0
+    blackOutlineMedianDash: jasp.QmlBool = False
+    addMedianLine: jasp.QmlBool = False
+    dodgeMedianLine: jasp.QmlFloat = 0.8
+    linewidthMedianLine: jasp.QmlFloat = 1.0
+    alphaMedianLine: jasp.QmlFloat = 1.0
+    blackOutlineMedianLine: jasp.QmlBool = False
+    addMedianArea: jasp.QmlBool = False
+    dodgeMedianArea: jasp.QmlFloat = 0.8
+    linewidthMedianArea: jasp.QmlFloat = 1.0
+    alphaMedianArea: jasp.QmlFloat = 1.0
+    addMedianDot: jasp.QmlBool = False
+    dodgeMedianDot: jasp.QmlFloat = 0.8
+    sizeMedianDot: jasp.QmlFloat = 5.0
+    alphaMedianDot: jasp.QmlFloat = 1.0
+    blackOutlineMedianDot: jasp.QmlBool = False
+    whiteOutlineMedianDot: jasp.QmlBool = False
+    addMedianValue: jasp.QmlBool = False
+    fontsizeMedianValue: jasp.QmlFloat = 14.0
+    accuracyMedianValue: jasp.QmlFloat = 0.1
+    alphaMedianValue: jasp.QmlFloat = 1.0
+    hjustMedianValue: jasp.QmlFloat = 0.5
+    vjustMedianValue: jasp.QmlFloat = -0.5
+    blackOutlineMedianValue: jasp.QmlBool = False
 
     # Error bars & ribbons
-    addSEMErrorBar: bool = False
-    dodgeSEMErrorBar: float = 0.8
-    widthSEMErrorBar: float = 0.3
-    linewidthSEMErrorBar: float = 1.0
-    transparencySEMErrorBar: float = 1.0
-    blackOutlineSEMErrorBar: bool = False
-    addRangeErrorBar: bool = False
-    dodgeRangeErrorBar: float = 0.8
-    widthRangeErrorBar: float = 0.3
-    linewidthRangeErrorBar: float = 1.0
-    transparencyRangeErrorBar: float = 1.0
-    blackOutlineRangeErrorBar: bool = False
-    addSDErrorBar: bool = False
-    dodgeSDErrorBar: float = 0.8
-    widthSDErrorBar: float = 0.3
-    linewidthSDErrorBar: float = 1.0
-    transparencySDErrorBar: float = 1.0
-    blackOutlineSDErrorBar: bool = False
-    addCI95ErrorBar: bool = False
-    dodgeCI95ErrorBar: float = 0.8
-    widthCI95ErrorBar: float = 0.3
-    linewidthCI95ErrorBar: float = 1.0
-    transparencyCI95ErrorBar: float = 1.0
-    blackOutlineCI95ErrorBar: bool = False
+    addSEMErrorBar: jasp.QmlBool = False
+    dodgeSEMErrorBar: jasp.QmlFloat = 0.8
+    widthSEMErrorBar: jasp.QmlFloat = 0.3
+    linewidthSEMErrorBar: jasp.QmlFloat = 1.0
+    transparencySEMErrorBar: jasp.QmlFloat = 1.0
+    blackOutlineSEMErrorBar: jasp.QmlBool = False
+    addRangeErrorBar: jasp.QmlBool = False
+    dodgeRangeErrorBar: jasp.QmlFloat = 0.8
+    widthRangeErrorBar: jasp.QmlFloat = 0.3
+    linewidthRangeErrorBar: jasp.QmlFloat = 1.0
+    transparencyRangeErrorBar: jasp.QmlFloat = 1.0
+    blackOutlineRangeErrorBar: jasp.QmlBool = False
+    addSDErrorBar: jasp.QmlBool = False
+    dodgeSDErrorBar: jasp.QmlFloat = 0.8
+    widthSDErrorBar: jasp.QmlFloat = 0.3
+    linewidthSDErrorBar: jasp.QmlFloat = 1.0
+    transparencySDErrorBar: jasp.QmlFloat = 1.0
+    blackOutlineSDErrorBar: jasp.QmlBool = False
+    addCI95ErrorBar: jasp.QmlBool = False
+    dodgeCI95ErrorBar: jasp.QmlFloat = 0.8
+    widthCI95ErrorBar: jasp.QmlFloat = 0.3
+    linewidthCI95ErrorBar: jasp.QmlFloat = 1.0
+    transparencyCI95ErrorBar: jasp.QmlFloat = 1.0
+    blackOutlineCI95ErrorBar: jasp.QmlBool = False
 
-    addSemRibbon: bool = False
-    alphaSemRibbon: float = 0.4
-    blackOutlineSemRibbon: bool = False
-    addRangeRibbon: bool = False
-    alphaRangeRibbon: float = 0.4
-    blackOutlineRangeRibbon: bool = False
-    addSdRibbon: bool = False
-    alphaSdRibbon: float = 0.4
-    blackOutlineSdRibbon: bool = False
-    addCi95Ribbon: bool = False
-    alphaCi95Ribbon: float = 0.4
-    blackOutlineCi95Ribbon: bool = False
+    addSemRibbon: jasp.QmlBool = False
+    alphaSemRibbon: jasp.QmlFloat = 0.4
+    blackOutlineSemRibbon: jasp.QmlBool = False
+    addRangeRibbon: jasp.QmlBool = False
+    alphaRangeRibbon: jasp.QmlFloat = 0.4
+    blackOutlineRangeRibbon: jasp.QmlBool = False
+    addSdRibbon: jasp.QmlBool = False
+    alphaSdRibbon: jasp.QmlFloat = 0.4
+    blackOutlineSdRibbon: jasp.QmlBool = False
+    addCi95Ribbon: jasp.QmlBool = False
+    alphaCi95Ribbon: jasp.QmlFloat = 0.4
+    blackOutlineCi95Ribbon: jasp.QmlBool = False
 
     # Curve fit, reference & identity lines
-    addCurveFitPlotBuilder: bool = False
-    curvaFitMethod: str = "lm"
-    linewidthCurveFit: float = 1.0
-    dodgeCurveFit: float = 0.8
-    transparencyCurveFit: float = 0.2
-    seCurveFit: bool = True
-    blackOutlineCurveFit: bool = False
+    addCurveFitPlotBuilder: jasp.QmlBool = False
+    curvaFitMethod: jasp.QmlStr = "lm"
+    linewidthCurveFit: jasp.QmlFloat = 1.0
+    dodgeCurveFit: jasp.QmlFloat = 0.8
+    transparencyCurveFit: jasp.QmlFloat = 0.2
+    seCurveFit: jasp.QmlBool = True
+    blackOutlineCurveFit: jasp.QmlBool = False
 
-    addReferenceLinePlotBuilder: bool = False
-    xReferenceLine: str = ""
-    yReferenceLine: str = ""
-    linewidhtReferenceLines: float = 1.0
-    colorReferenceLine: str = "lightgray"
+    addReferenceLinePlotBuilder: jasp.QmlBool = False
+    xReferenceLine: jasp.QmlStr = ""
+    yReferenceLine: jasp.QmlStr = ""
+    linewidhtReferenceLines: jasp.QmlFloat = 1.0
+    colorReferenceLine: jasp.QmlStr = "lightgray"
 
-    addIdentityLinePlotBuilder: bool = False
-    reversedirectionIdentityLine: bool = False
-    colorIdentityLine: str = "lightgray"
+    addIdentityLinePlotBuilder: jasp.QmlBool = False
+    reversedirectionIdentityLine: jasp.QmlBool = False
+    colorIdentityLine: jasp.QmlStr = "lightgray"
 
     # Axis controls
-    titleXPlotBuilder: str = ""
-    limitFromX: str = ""
-    limitToX: str = ""
-    breakFromX: str = ""
-    breakToX: str = ""
-    breakByX: str = ""
-    rotateXLabel: bool = False
-    cutShortScale: bool = False
-    XPaddingFirst: float = 0.05
-    XPaddingSecond: float = 0.05
-    enableSort: bool = False
-    sortXLabelsOrder: str = "Increasing"
-    aggregationFun: str = "mean"
+    titleXPlotBuilder: jasp.QmlStr = ""
+    limitFromX: jasp.QmlStr = ""
+    limitToX: jasp.QmlStr = ""
+    breakFromX: jasp.QmlStr = ""
+    breakToX: jasp.QmlStr = ""
+    breakByX: jasp.QmlStr = ""
+    rotateXLabel: jasp.QmlBool = False
+    cutShortScale: jasp.QmlBool = False
+    XPaddingFirst: jasp.QmlFloat = 0.05
+    XPaddingSecond: jasp.QmlFloat = 0.05
+    enableSort: jasp.QmlBool = False
+    sortXLabelsOrder: jasp.QmlStr = "Increasing"
+    aggregationFun: jasp.QmlStr = "mean"
     xAxisLabelRenamer: list[dict[str, Any]] = Field(default_factory=list)
 
-    titleYPlotBuilder: str = ""
-    limitFromY: str = ""
-    limitToY: str = ""
-    breakFromY: str = ""
-    breakToY: str = ""
-    breakByY: str = ""
-    rotateYLabel: bool = False
-    cutShortScaleY: bool = False
-    YPaddingFirst: float = 0.04
-    YPaddingSecond: float = 0.05
-    enableSortY: bool = False
-    sortYLabelsOrder: str = "Increasing"
-    aggregationFunY: str = "mean"
+    titleYPlotBuilder: jasp.QmlStr = ""
+    limitFromY: jasp.QmlStr = ""
+    limitToY: jasp.QmlStr = ""
+    breakFromY: jasp.QmlStr = ""
+    breakToY: jasp.QmlStr = ""
+    breakByY: jasp.QmlStr = ""
+    rotateYLabel: jasp.QmlBool = False
+    cutShortScaleY: jasp.QmlBool = False
+    YPaddingFirst: jasp.QmlFloat = 0.04
+    YPaddingSecond: jasp.QmlFloat = 0.05
+    enableSortY: jasp.QmlBool = False
+    sortYLabelsOrder: jasp.QmlStr = "Increasing"
+    aggregationFunY: jasp.QmlStr = "mean"
     yAxisLabelRenamer: list[dict[str, Any]] = Field(default_factory=list)
-    asPercentage: bool = False
+    asPercentage: jasp.QmlBool = False
 
     # Title, caption, labels & annotations
-    titlePlotBuilder: str = ""
-    captionPlotBuilder: str = ""
-    labelVariablePlotBuilder: str = ""
-    fontsizeDataLabels: float = 4.0
-    backgroundDataLabels: bool = False
+    titlePlotBuilder: jasp.QmlStr = ""
+    captionPlotBuilder: jasp.QmlStr = ""
+    labelVariablePlotBuilder: jasp.QmlVar = ""
+    fontsizeDataLabels: jasp.QmlFloat = 4.0
+    backgroundDataLabels: jasp.QmlBool = False
     annotationPlotBuilder: list[dict[str, Any]] = Field(default_factory=list)
 
     # Theme, color, sizing, legend, layer order
-    plotStyle: str = "JASP"
-    baseFontSize: float = 18.0
-    colorByGroup: str = "none"
-    colorsAll: str = "jaspPalette"
-    customColors: str = ""
-    widthPlotBuilder: float = 380.0
-    heightPlotBuilder: float = 300.0
-    topMargin: float = 10.0
-    rightMargin: float = 10.0
-    bottomMargin: float = 10.0
-    leftMargin: float = 10.0
-    flipPlot: bool = False
-    legendPosistionPlotBuilder: str = "right"
-    removeLegendTitle: bool = False
+    plotStyle: jasp.QmlStr = "JASP"
+    baseFontSize: jasp.QmlFloat = 18.0
+    colorByGroup: jasp.QmlStr = "none"
+    colorsAll: jasp.QmlStr = "jaspPalette"
+    customColors: jasp.QmlStr = ""
+    widthPlotBuilder: jasp.QmlFloat = 380.0
+    heightPlotBuilder: jasp.QmlFloat = 300.0
+    topMargin: jasp.QmlFloat = 10.0
+    rightMargin: jasp.QmlFloat = 10.0
+    bottomMargin: jasp.QmlFloat = 10.0
+    leftMargin: jasp.QmlFloat = 10.0
+    flipPlot: jasp.QmlBool = False
+    legendPosistionPlotBuilder: jasp.QmlStr = "right"
+    removeLegendTitle: jasp.QmlBool = False
     colorLabelRenamer: list[dict[str, Any]] = Field(default_factory=list)
-    layerOrder: str = ""
+    layerOrder: jasp.QmlStr = ""
 
     # Split & Grid controls
-    scales: str = "fixed"
-    axes: str = "margins"
-    axisLabels: str = "all"
+    scales: jasp.QmlStr = "fixed"
+    axes: jasp.QmlStr = "margins"
+    axisLabels: jasp.QmlStr = "all"
     asTable: Any = "bottom-right"
-    space: str = "fixed"
-    margins: bool = False
-    xAxisTitleSplit: str = ""
-    yAxisTitleSplit: str = ""
-    scalesFacetWrap: str = "fixed"
+    space: jasp.QmlStr = "fixed"
+    margins: jasp.QmlBool = False
+    xAxisTitleSplit: jasp.QmlStr = ""
+    yAxisTitleSplit: jasp.QmlStr = ""
+    scalesFacetWrap: jasp.QmlStr = "fixed"
     asTableFacetWrap: Any = "bottom-rightFacetWrap"
     nrowFacetWrap: Any = 1
     ncolFacetWrap: Any = 1
-    stripPosition: str = "top"
+    stripPosition: jasp.QmlStr = "top"
 
     # P-value brackets & custom comparison lines
-    labelcolor: str = "black"
-    labelSizePValue: float = 4.5
-    yPositionPValue: float = 70.0
-    stepDistance: float = 0.15
+    labelcolor: jasp.QmlStr = "black"
+    labelSizePValue: jasp.QmlFloat = 4.5
+    yPositionPValue: jasp.QmlFloat = 70.0
+    stepDistance: jasp.QmlFloat = 0.15
     pairwiseComparisons: list[dict[str, Any]] = Field(default_factory=list)
     annotationLineList: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -460,88 +461,11 @@ class PlotBuilderTabSpec(BaseModel):
     def _coerce_tab(cls, data: Any) -> Any:
         if cls is not PlotBuilderTabSpec:
             return data
+        if isinstance(data, str):
+            return {"value": data}
         if not isinstance(data, dict):
             return {}
-        out = unwrap_jasp_float(dict(data))
-
-        # Extract `.types` metadata from variable QML envelopes
-        for vkey in ("variableXPlotBuilder", "variableYPlotBuilder", "variableColorPlotBuilder"):
-            tkey = f"{vkey}.types"
-            if vkey in out and tkey not in out:
-                t = extract_qml_types(out[vkey])
-                if t:
-                    out[tkey] = t
-
-        # Unwrap single-variable and string fields (including 1-element list envelopes from ComponentsList/TabView!)
-        str_fields = (
-            "value",
-            "isRM",
-            "variableXPlotBuilder",
-            "variableYPlotBuilder",
-            "variableColorPlotBuilder",
-            "columnsvariableSplitPlotBuilder",
-            "rowsvariableSplitPlotBuilder",
-            "gridVariablePlotBuilder",
-            "xVarRM",
-            "groupVarRM",
-            "colSplitRM",
-            "rowSplitRM",
-            "gridVarRM",
-            "sizeVariablePlotBuilder",
-            "pointShapeVariable",
-            "labelVariablePlotBuilder",
-            "ellipseType",
-            "densityOverlayMode",
-            "drawQuantilesViolinPlotBuilder",
-            "scaleViolinPlotBuilder",
-            "propMode",
-            "curvaFitMethod",
-            "xReferenceLine",
-            "yReferenceLine",
-            "colorReferenceLine",
-            "colorIdentityLine",
-            "titleXPlotBuilder",
-            "limitFromX",
-            "limitToX",
-            "breakFromX",
-            "breakToX",
-            "breakByX",
-            "sortXLabelsOrder",
-            "aggregationFun",
-            "titleYPlotBuilder",
-            "limitFromY",
-            "limitToY",
-            "breakFromY",
-            "breakToY",
-            "breakByY",
-            "sortYLabelsOrder",
-            "aggregationFunY",
-            "titlePlotBuilder",
-            "captionPlotBuilder",
-            "plotStyle",
-            "colorByGroup",
-            "colorsAll",
-            "customColors",
-            "legendPosistionPlotBuilder",
-            "layerOrder",
-            "scales",
-            "axes",
-            "axisLabels",
-            "space",
-            "xAxisTitleSplit",
-            "yAxisTitleSplit",
-            "scalesFacetWrap",
-            "stripPosition",
-            "labelcolor",
-        )
-        for sf in str_fields:
-            if sf in out:
-                out[sf] = coerce_single_str(out[sf], "")
-
-        for lf in ("repeatedMeasuresCells", "betweenSubjectFactors", "covariates"):
-            if lf in out:
-                out[lf] = coerce_str_list(out[lf])
-
+        out = dict(data)
         for cf in (
             "xAxisLabelRenamer",
             "yAxisLabelRenamer",
@@ -554,61 +478,14 @@ class PlotBuilderTabSpec(BaseModel):
                 out[cf] = _coerce_component_rows(out[cf])
 
         if "repeatedMeasuresFactors" in out and isinstance(out["repeatedMeasuresFactors"], list):
-            rm_facs: list[dict[str, Any]] = []
-            for fac in out["repeatedMeasuresFactors"]:
-                if isinstance(fac, dict):
-                    rm_facs.append(
-                        {
-                            "name": coerce_single_str(fac.get("name"), ""),
-                            "levels": coerce_str_list(fac.get("levels")),
-                        }
-                    )
-            out["repeatedMeasuresFactors"] = rm_facs
-
-        # Coerce accuracy fields that may arrive as string like "0.1" or "0.01"
-        for af in ("accuracyCountValue", "accuracySumValue", "accuracyMeanValue", "accuracyMedianValue"):
-            if af in out:
-                out[af] = coerce_float(out[af], 0.1)
-
-        # Unwrap any scalar numeric/bool fields wrapped in 1-element lists
-        for k, v in list(out.items()):
-            if (
-                isinstance(v, list)
-                and len(v) == 1
-                and not isinstance(v[0], dict)
-                and k
-                not in (
-                    "repeatedMeasuresFactors",
-                    "repeatedMeasuresCells",
-                    "betweenSubjectFactors",
-                    "covariates",
-                    "xAxisLabelRenamer",
-                    "yAxisLabelRenamer",
-                    "colorLabelRenamer",
-                    "annotationPlotBuilder",
-                    "pairwiseComparisons",
-                    "annotationLineList",
-                    "variableXPlotBuilder.types",
-                    "variableYPlotBuilder.types",
-                    "variableColorPlotBuilder.types",
-                    "variableXPlotBuilder_types",
-                    "variableYPlotBuilder_types",
-                    "variableColorPlotBuilder_types",
-                )
-            ):
-                out[k] = unwrap_component_scalar(v)
-
-        for tf in (
-            "variableXPlotBuilder.types",
-            "variableYPlotBuilder.types",
-            "variableColorPlotBuilder.types",
-            "variableXPlotBuilder_types",
-            "variableYPlotBuilder_types",
-            "variableColorPlotBuilder_types",
-        ):
-            if tf in out:
-                out[tf] = coerce_str_list(out[tf])
-
+            out["repeatedMeasuresFactors"] = [
+                {
+                    "name": coerce_single_str(fac.get("name"), ""),
+                    "levels": coerce_str_list(fac.get("levels")),
+                }
+                for fac in out["repeatedMeasuresFactors"]
+                if isinstance(fac, dict)
+            ]
         return out
 
     def referenced_columns(self) -> list[str]:
@@ -705,47 +582,72 @@ class _PlotBuilderNestedQmlFields(BaseModel):
 class PlotBuilderOptions(PlotBuilderTabSpec, _PlotBuilderNestedQmlFields):
     """Top-level `jaspPlotBuilder` options model covering `PlotBuilderTab` + Plot Layout controls."""
 
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
     plot_builder_tab: list[PlotBuilderTabSpec] = Field(
         default_factory=lambda: [PlotBuilderTabSpec()], alias="PlotBuilderTab"
     )
-    column_width_input: str = Field(default="", alias="columnWidthInput")
-    row_specifications: list[dict[str, Any]] = Field(default_factory=list, alias="rowSpecifications")
-    rel_height_within_row_layout: str = Field(default="", alias="relHeightWithinRowLayout")
-    full_row_specifications: list[dict[str, Any]] = Field(default_factory=list, alias="fullRowSpecifications")
-    label_size: float = Field(default=18.0, alias="labelSize")
-    label_distance1: float = Field(default=0.05, alias="labelDistance1")
-    label_distance2: float = Field(default=0.95, alias="labelDistance2")
-    relative_height: str = Field(default="", alias="relativeHeight")
-    layout_width: float = Field(default=500.0, alias="layoutWidth")
-    layout_height: float = Field(default=500.0, alias="layoutHeight")
-    plot_spacing: float = Field(default=10.0, alias="plotSpacing")
-    get_common_legend: bool = Field(default=False, alias="getCommonLegend")
-    plot_width: int = Field(default=480, ge=100, le=2400, alias="plotWidth")
-    plot_height: int = Field(default=320, ge=100, le=2400, alias="plotHeight")
+    column_width_input: jasp.QmlStr = ""
+    row_specifications: list[dict[str, Any]] = Field(default_factory=list)
+    rel_height_within_row_layout: jasp.QmlStr = ""
+    full_row_specifications: list[dict[str, Any]] = Field(default_factory=list)
+    label_size: jasp.QmlFloat = 18.0
+    label_distance1: jasp.QmlFloat = 0.05
+    label_distance2: jasp.QmlFloat = 0.95
+    relative_height: jasp.QmlStr = ""
+    layout_width: jasp.QmlFloat = 500.0
+    layout_height: jasp.QmlFloat = 500.0
+    plot_spacing: jasp.QmlFloat = 10.0
+    get_common_legend: jasp.QmlBool = False
+    plot_width: jasp.QmlInt = Field(default=480, ge=100, le=2400)
+    plot_height: jasp.QmlInt = Field(default=320, ge=100, le=2400)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _preserve_nested_tab_types(
+        cls, data: Any, handler: ModelWrapValidatorHandler[Any]
+    ) -> Any:
+        """Preserve nested `{value, types}` envelopes inside `PlotBuilderTab` before Layer 1 unwrapping."""
+        if isinstance(data, dict):
+            out = dict(data)
+            if "plots" in out and "PlotBuilderTab" not in out and "plot_builder_tab" not in out:
+                out["PlotBuilderTab"] = out["plots"]
+            for tab_key in ("PlotBuilderTab", "plot_builder_tab"):
+                if tab_key in out:
+                    raw_tabs = out[tab_key]
+                    if isinstance(raw_tabs, dict):
+                        raw_tabs = [raw_tabs]
+                    if isinstance(raw_tabs, list):
+                        fixed_tabs: list[Any] = []
+                        for tab in raw_tabs:
+                            if isinstance(tab, dict):
+                                t = dict(tab)
+                                for vkey in (
+                                    "variableXPlotBuilder",
+                                    "variableYPlotBuilder",
+                                    "variableColorPlotBuilder",
+                                ):
+                                    tkey = f"{vkey}.types"
+                                    if vkey in t and tkey not in t and f"{vkey}_types" not in t:
+                                        ts = extract_qml_types(t[vkey])
+                                        if ts:
+                                            t[tkey] = ts
+                                fixed_tabs.append(t)
+                            else:
+                                fixed_tabs.append(tab)
+                        out[tab_key] = fixed_tabs
+                    else:
+                        out[tab_key] = []
+            return handler(out)
+        return handler(data)
 
     @model_validator(mode="before")
     @classmethod
     def _coerce_root(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return {}
-        out = unwrap_jasp_float(dict(data))
-        # Support `plots` shorthand alias in addition to canonical `PlotBuilderTab`
-        if "plots" in out and "PlotBuilderTab" not in out and "plot_builder_tab" not in out:
-            out["PlotBuilderTab"] = out["plots"]
-        if "PlotBuilderTab" in out:
-            raw_tabs = out["PlotBuilderTab"]
-            if isinstance(raw_tabs, dict):
-                out["PlotBuilderTab"] = [raw_tabs]
-            elif not isinstance(raw_tabs, list):
-                out["PlotBuilderTab"] = []
-        for lk in ("rowSpecifications", "fullRowSpecifications"):
+        out = dict(data)
+        for lk in ("rowSpecifications", "row_specifications", "fullRowSpecifications", "full_row_specifications"):
             if lk in out:
                 out[lk] = _coerce_component_rows(out[lk])
-        for sk in ("columnWidthInput", "relHeightWithinRowLayout", "relativeHeight"):
-            if sk in out:
-                out[sk] = coerce_single_str(out[sk], "")
         return out
 
 

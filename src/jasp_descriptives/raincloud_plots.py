@@ -9,31 +9,21 @@ from typing import Any, Literal
 import altair as alt
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator
 from scipy import stats as sp_stats
 
 import jasp
+from jasp import safe_slug_id
+from jasp.time import is_numeric_column
 from jasp_stats import r_quantile
 
 from ._common import (
-    coerce_bool,
-    coerce_float,
-    coerce_int,
-    coerce_single_str,
-    coerce_str_list,
     discrete_color_scale,
-    extract_qml_types,
-    is_numeric_column,
-    normalize_ci_level,
-    normalize_opacity,
     normalize_smoothing,
     ordered_levels_for_col,
     resolve_continuous_scheme,
     resolve_discrete_palette,
-    safe_slug_id,
     sanitize_css_color,
-    unwrap_component_scalar,
-    unwrap_jasp_float,
 )
 from .stats import fft_gaussian_kde, safe_bw_nrd0, safe_mean, safe_std
 
@@ -41,174 +31,103 @@ from .stats import fft_gaussian_kde, safe_bw_nrd0, safe_mean, safe_std
 # ── Options Model (1:1 parity with raincloudPlots.qml & raincloudPlotsWrapper.R) ──
 
 
-class RaincloudPlotsOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
+class RaincloudPlotsOptions(jasp.OptionsModel):
     # Variables
-    dependent_variables: list[str] = jasp.Vars(alias="dependentVariables", min_numeric_levels=2)
-    dependent_variables_types: list[str] = Field(default_factory=list, alias="dependentVariables.types")
-    primary_factor: str = jasp.Var(alias="primaryFactor", min_levels=2)
-    primary_factor_types: list[str] = Field(default_factory=list, alias="primaryFactor.types")
-    secondary_factor: str = jasp.Var(alias="secondaryFactor", min_levels=2)
-    secondary_factor_types: list[str] = Field(default_factory=list, alias="secondaryFactor.types")
-    covariate: str = Field(default="")
-    covariate_types: list[str] = Field(default_factory=list, alias="covariate.types")
-    observation_id: str = Field(default="", alias="observationId")
-    observation_id_types: list[str] = Field(default_factory=list, alias="observationId.types")
+    dependent_variables: jasp.QmlVars = jasp.Vars(min_numeric_levels=2)
+    dependent_variables_types: jasp.QmlVars = Field(
+        default_factory=list, alias="dependentVariables.types"
+    )
+    primary_factor: jasp.QmlVar = jasp.Var(min_levels=2)
+    primary_factor_types: jasp.QmlVars = Field(default_factory=list, alias="primaryFactor.types")
+    secondary_factor: jasp.QmlVar = jasp.Var(min_levels=2)
+    secondary_factor_types: jasp.QmlVars = Field(
+        default_factory=list, alias="secondaryFactor.types"
+    )
+    covariate: jasp.QmlVar = ""
+    covariate_types: jasp.QmlVars = Field(default_factory=list, alias="covariate.types")
+    observation_id: jasp.QmlVar = ""
+    observation_id_types: jasp.QmlVars = Field(default_factory=list, alias="observationId.types")
 
     # General
-    color_palette: str = Field(default="colorblind", alias="colorPalette")
-    covariate_palette: str = Field(default="viridis", alias="covariatePalette")
-    color_anyway: bool = Field(default=True, alias="colorAnyway")
-    show_legend: bool = Field(default=False, alias="showLegend")
-    horizontal: bool = False
-    table: bool = False
-    table_box_statistics: bool = Field(default=True, alias="tableBoxStatistics")
+    color_palette: jasp.QmlStr = "colorblind"
+    covariate_palette: jasp.QmlStr = "viridis"
+    color_anyway: jasp.QmlBool = True
+    show_legend: jasp.QmlBool = False
+    horizontal: jasp.QmlBool = False
+    table: jasp.QmlBool = False
+    table_box_statistics: jasp.QmlBool = True
 
     # Cloud Elements
-    show_vio: bool = Field(default=True, alias="showVio")
-    show_box: bool = Field(default=True, alias="showBox")
-    show_point: bool = Field(default=True, alias="showPoint")
+    show_vio: jasp.QmlBool = True
+    show_box: jasp.QmlBool = True
+    show_point: jasp.QmlBool = True
 
-    vio_nudge: float = Field(default=0.15, alias="vioNudge")
-    vio_height: float = Field(default=0.7, gt=0.0, alias="vioHeight")
-    vio_opacity: float = Field(default=0.5, ge=0.0, le=1.0, alias="vioOpacity")
-    vio_outline: Literal["colorPalette", "black", "none"] = Field(
-        default="colorPalette", alias="vioOutline"
-    )
-    vio_outline_width: float = Field(default=1.0, ge=0.0, alias="vioOutlineWidth")
-    vio_smoothing: float = Field(default=1.0, gt=0.0, alias="vioSmoothing")
+    vio_nudge: jasp.QmlFloat = 0.15
+    vio_height: jasp.QmlFloat = Field(default=0.7, gt=0.0)
+    vio_opacity: jasp.QmlProportion = Field(default=0.5, ge=0.0, le=1.0)
+    vio_outline: Literal["colorPalette", "black", "none"] = "colorPalette"
+    vio_outline_width: jasp.QmlFloat = Field(default=1.0, ge=0.0)
+    vio_smoothing: jasp.QmlFloat = Field(default=1.0, gt=0.0)
 
-    box_nudge: float = Field(default=0.0, alias="boxNudge")
-    box_width: float = Field(default=0.1, ge=0.0, alias="boxWidth")
-    box_padding: float = Field(default=0.1, ge=0.0, alias="boxPadding")
-    box_opacity: float = Field(default=0.5, ge=0.0, le=1.0, alias="boxOpacity")
-    box_outline: Literal["colorPalette", "black", "none"] = Field(
-        default="colorPalette", alias="boxOutline"
-    )
-    box_outline_width: float = Field(default=1.0, ge=0.0, alias="boxOutlineWidth")
+    box_nudge: jasp.QmlFloat = 0.0
+    box_width: jasp.QmlFloat = Field(default=0.1, ge=0.0)
+    box_padding: jasp.QmlFloat = Field(default=0.1, ge=0.0)
+    box_opacity: jasp.QmlProportion = Field(default=0.5, ge=0.0, le=1.0)
+    box_outline: Literal["colorPalette", "black", "none"] = "colorPalette"
+    box_outline_width: jasp.QmlFloat = Field(default=1.0, ge=0.0)
 
-    point_nudge: float = Field(default=0.19, alias="pointNudge")
-    point_spread: float = Field(default=0.065, ge=0.0, alias="pointSpread")
-    point_size: float = Field(default=2.5, ge=0.0, alias="pointSize")
-    point_opacity: float = Field(default=0.5, ge=0.0, le=1.0, alias="pointOpacity")
-    jitter: bool = False
+    point_nudge: jasp.QmlFloat = 0.19
+    point_spread: jasp.QmlFloat = Field(default=0.065, ge=0.0)
+    point_size: jasp.QmlFloat = Field(default=2.5, ge=0.0)
+    point_opacity: jasp.QmlProportion = Field(default=0.5, ge=0.0, le=1.0)
+    jitter: jasp.QmlBool = False
 
-    observation_id_line_opacity: float = Field(
-        default=0.25, ge=0.0, le=1.0, alias="observationIdLineOpacity"
-    )
-    observation_id_line_width: float = Field(default=1.0, ge=0.0, alias="observationIdLineWidth")
+    observation_id_line_opacity: jasp.QmlProportion = Field(default=0.25, ge=0.0, le=1.0)
+    observation_id_line_width: jasp.QmlFloat = Field(default=1.0, ge=0.0)
 
     # Axes, Caption, Plot Size
-    custom_axis_limits: bool = Field(default=False, alias="customAxisLimits")
-    lower_axis_limit: float = Field(default=0.0, alias="lowerAxisLimit")
-    upper_axis_limit: float = Field(default=1000.0, alias="upperAxisLimit")
-    show_caption: bool = Field(default=True, alias="showCaption")
-    width_plot: int = Field(default=600, ge=100, le=2400, alias="widthPlot")
-    height_plot: int = Field(default=350, ge=100, le=2400, alias="heightPlot")
-    plot_width: int = Field(default=480, ge=100, le=2400, alias="plotWidth")
-    plot_height: int = Field(default=320, ge=100, le=2400, alias="plotHeight")
+    custom_axis_limits: jasp.QmlBool = False
+    lower_axis_limit: jasp.QmlFloat = 0.0
+    upper_axis_limit: jasp.QmlFloat = 1000.0
+    show_caption: jasp.QmlBool = True
+    width_plot: jasp.QmlInt = Field(default=600, ge=100, le=2400)
+    height_plot: jasp.QmlInt = Field(default=350, ge=100, le=2400)
+    plot_width: jasp.QmlInt = Field(default=480, ge=100, le=2400)
+    plot_height: jasp.QmlInt = Field(default=320, ge=100, le=2400)
 
     # Advanced: Means & Intervals
-    mean: bool = False
-    mean_position: Literal["likeBox", "onAxisTicks"] = Field(default="likeBox", alias="meanPosition")
-    mean_size: float = Field(default=6.0, ge=0.0, alias="meanSize")
-    mean_lines: bool = Field(default=False, alias="meanLines")
-    mean_lines_opacity: float = Field(default=0.5, ge=0.0, le=1.0, alias="meanLinesOpacity")
-    mean_lines_width: float = Field(default=1.0, ge=0.0, alias="meanLinesWidth")
+    mean: jasp.QmlBool = False
+    mean_position: Literal["likeBox", "onAxisTicks"] = "likeBox"
+    mean_size: jasp.QmlFloat = Field(default=6.0, ge=0.0)
+    mean_lines: jasp.QmlBool = False
+    mean_lines_opacity: jasp.QmlProportion = Field(default=0.5, ge=0.0, le=1.0)
+    mean_lines_width: jasp.QmlFloat = Field(default=1.0, ge=0.0)
 
-    mean_interval: bool = Field(default=False, alias="meanInterval")
-    mean_interval_option: Literal["ci", "se", "sd"] = Field(default="ci", alias="meanIntervalOption")
-    mean_ci_width: float = Field(default=0.95, gt=0.0, lt=1.0, alias="meanCiWidth")
+    mean_interval: jasp.QmlBool = False
+    mean_interval_option: Literal["ci", "se", "sd"] = "ci"
+    mean_ci_width: jasp.QmlCI = Field(default=0.95, gt=0.0, lt=1.0)
 
     # Advanced: Custom Clouds Table
-    number_of_clouds: int = Field(default=1, ge=1, alias="numberOfClouds")
-    custom_sides: bool = Field(default=False, alias="customSides")
-    mean_interval_custom: bool = Field(default=False, alias="meanIntervalCustom")
-    custom_colors: bool = Field(default=False, alias="customColors")
-    customization_table: list[Any] = Field(default_factory=list, alias="customizationTable")
+    number_of_clouds: jasp.QmlInt = Field(default=1, ge=1)
+    custom_sides: jasp.QmlBool = False
+    mean_interval_custom: jasp.QmlBool = False
+    custom_colors: jasp.QmlBool = False
+    customization_table: list[Any] = Field(default_factory=list)
 
     # Invisible QML alignment placeholders in raincloudPlots.qml
-    placeholder1: float = 0.0
-    placeholder2: float = 0.0
-    placeholder3: float = 0.0
-    placeholder4: float = 0.0
-    placeholder5: float = 0.0
-    placeholder6: float = 0.0
-    placeholder7: float = 0.0
-    placeholder8: float = 0.0
-
-    @model_validator(mode="before")
-    @classmethod
-    def _coerce_qml(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        out = unwrap_jasp_float(dict(data))
-        for key, tkey in (
-            ("dependentVariables", "dependentVariables.types"),
-            ("primaryFactor", "primaryFactor.types"),
-            ("secondaryFactor", "secondaryFactor.types"),
-            ("covariate", "covariate.types"),
-            ("observationId", "observationId.types"),
-        ):
-            if key in out and tkey not in out and tkey.replace(".", "_") not in out:
-                t = extract_qml_types(out[key])
-                if t:
-                    out[tkey] = t
-        return out
-
-    @field_validator(
-        "dependent_variables",
-        "dependent_variables_types",
-        "primary_factor_types",
-        "secondary_factor_types",
-        "covariate_types",
-        "observation_id_types",
-        mode="before",
-    )
-    @classmethod
-    def _v_list(cls, v: Any) -> list[str]:
-        return coerce_str_list(v)
-
-    @field_validator(
-        "primary_factor",
-        "secondary_factor",
-        "covariate",
-        "observation_id",
-        "color_palette",
-        "covariate_palette",
-        mode="before",
-    )
-    @classmethod
-    def _v_str(cls, v: Any) -> str:
-        return coerce_single_str(v)
-
-    @field_validator(
-        "vio_opacity",
-        "box_opacity",
-        "point_opacity",
-        "observation_id_line_opacity",
-        "mean_lines_opacity",
-        mode="before",
-    )
-    @classmethod
-    def _v_opacity(cls, v: Any) -> float:
-        return normalize_opacity(v, default=0.5)
+    placeholder1: jasp.QmlFloat = 0.0
+    placeholder2: jasp.QmlFloat = 0.0
+    placeholder3: jasp.QmlFloat = 0.0
+    placeholder4: jasp.QmlFloat = 0.0
+    placeholder5: jasp.QmlFloat = 0.0
+    placeholder6: jasp.QmlFloat = 0.0
+    placeholder7: jasp.QmlFloat = 0.0
+    placeholder8: jasp.QmlFloat = 0.0
 
     @field_validator("vio_smoothing", mode="before")
     @classmethod
     def _v_smoothing(cls, v: Any) -> float:
         return normalize_smoothing(v, default=1.0)
-
-    @field_validator("mean_ci_width", mode="before")
-    @classmethod
-    def _v_ci(cls, v: Any) -> float:
-        return normalize_ci_level(v, default=0.95)
-
-    @field_validator("width_plot", "height_plot", "plot_width", "plot_height", "number_of_clouds", mode="before")
-    @classmethod
-    def _v_int(cls, v: Any) -> int:
-        return coerce_int(v, default=1)
 
     @field_validator("customization_table", mode="before")
     @classmethod
@@ -234,11 +153,11 @@ def _parse_customization_table(
         if isinstance(col_entry, dict) and "values" in col_entry:
             vals = col_entry["values"]
             if isinstance(vals, list):
-                return [unwrap_component_scalar(x) for x in vals]
-            return [unwrap_component_scalar(vals)]
+                return [jasp.qml.unwrap_component_scalar(x) for x in vals]
+            return [jasp.qml.unwrap_component_scalar(vals)]
         if isinstance(col_entry, list):
-            return [unwrap_component_scalar(x) for x in col_entry]
-        return [unwrap_component_scalar(col_entry)]
+            return [jasp.qml.unwrap_component_scalar(x) for x in col_entry]
+        return [jasp.qml.unwrap_component_scalar(col_entry)]
 
     # Standard JASP TableView format: 4 column dicts [{"values": ...}, ...]
     if len(raw_table) >= 4 and all(isinstance(c, dict) and "values" in c for c in raw_table[:4]):
@@ -248,8 +167,8 @@ def _parse_customization_table(
         c3 = _col_values(raw_table[3])
         sides = [str(x or "R").strip().lower()[:1] or "r" for x in c0]
         sides = ["l" if s == "l" else "r" for s in sides]
-        lowers = [coerce_float(x, 0.0) for x in c1]
-        uppers = [coerce_float(x, 0.0) for x in c2]
+        lowers = [jasp.qml.coerce_float(x, 0.0) for x in c1]
+        uppers = [jasp.qml.coerce_float(x, 0.0) for x in c2]
         colors = [sanitize_css_color(str(x or "#00A9E6"), "#00A9E6") for x in c3]
         return (sides, lowers, uppers, colors)
 
@@ -257,12 +176,12 @@ def _parse_customization_table(
     if all(isinstance(r, dict) for r in raw_table):
         sides, lowers, uppers, colors = [], [], [], []
         for r in raw_table:
-            s = str(unwrap_component_scalar(r.get("Orientation", r.get("side", "R"))) or "R").strip().lower()[:1]
+            s = str(jasp.qml.unwrap_component_scalar(r.get("Orientation", r.get("side", "R"))) or "R").strip().lower()[:1]
             sides.append("l" if s == "l" else "r")
-            lowers.append(coerce_float(r.get("Lower Limit", r.get("lower", 0.0)), 0.0))
-            uppers.append(coerce_float(r.get("Upper Limit", r.get("upper", 0.0)), 0.0))
+            lowers.append(jasp.qml.coerce_float(r.get("Lower Limit", r.get("lower", 0.0)), 0.0))
+            uppers.append(jasp.qml.coerce_float(r.get("Upper Limit", r.get("upper", 0.0)), 0.0))
             colors.append(
-                sanitize_css_color(str(unwrap_component_scalar(r.get("Color", r.get("color", "#00A9E6"))) or "#00A9E6"))
+                sanitize_css_color(str(jasp.qml.unwrap_component_scalar(r.get("Color", r.get("color", "#00A9E6"))) or "#00A9E6"))
             )
         return (sides, lowers, uppers, colors)
 

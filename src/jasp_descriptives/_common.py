@@ -1,15 +1,13 @@
-"""Shared QML wire-coercion, factor-ordering, palette, and math utilities for `jaspDescriptivesNeo`."""
+"""Shared factor-ordering, palette, and math utilities for `jaspDescriptivesNeo`."""
 
 from __future__ import annotations
 
-import datetime as dt
 import math
 import re
 from typing import Any, Sequence
 
 import altair as alt
 import numpy as np
-import polars as pl
 from scipy import stats as sp_stats
 
 import jasp
@@ -18,166 +16,9 @@ import jasp_graphs as jg
 from .plots import _loess_1d
 
 
-# ── QML Wire Unwrapping & Coercion ───────────────────────────────────────────
-
-
-def unwrap_jasp_float(val: Any) -> Any:
-    """Recursively unwrap JASP wire float sentinels `{"$jaspFloat": "Inf" | "-Inf" | "NaN"}`."""
-    if isinstance(val, dict):
-        if "$jaspFloat" in val and len(val) == 1:
-            tag = str(val["$jaspFloat"]).strip().lower()
-            if tag in ("inf", "+inf", "infinity", "+infinity"):
-                return math.inf
-            if tag in ("-inf", "-infinity"):
-                return -math.inf
-            if tag in ("nan", "na"):
-                return math.nan
-            try:
-                return float(val["$jaspFloat"])
-            except (TypeError, ValueError):
-                return math.nan
-        return {k: unwrap_jasp_float(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [unwrap_jasp_float(x) for x in val]
-    return val
-
-
-def unwrap_qml(val: Any) -> Any:
-    """Unwrap `{value, types}` / `{value, optionKey}` / `{"$jaspFloat": ...}` envelopes."""
-    v = unwrap_jasp_float(val)
-    if isinstance(v, dict) and "value" in v and ("types" in v or "optionKey" in v):
-        return unwrap_jasp_float(v["value"])
-    return v
-
-
-def unwrap_component_scalar(val: Any) -> Any:
-    """Unwrap QML `ComponentsList` 1-element list envelopes (e.g. `["#"]` -> `"#"`, `[0.5]` -> `0.5`)."""
-    v = unwrap_qml(val)
-    while isinstance(v, list) and len(v) == 1:
-        v = unwrap_qml(v[0])
-    if isinstance(v, list) and len(v) == 0:
-        return None
-    return v
-
-
-def extract_qml_types(raw: Any) -> list[str]:
-    """Extract `types` list from a QML `{value, types}` envelope."""
-    if isinstance(raw, dict) and "types" in raw:
-        t_raw = raw.get("types")
-        if isinstance(t_raw, list):
-            return [str(unwrap_component_scalar(t) or "") for t in t_raw if t is not None]
-        if isinstance(t_raw, str) and t_raw:
-            return [t_raw]
-    return []
-
-
-def coerce_str_list(val: Any) -> list[str]:
-    v = unwrap_qml(val)
-    if v is None:
-        return []
-    if isinstance(v, str):
-        return [v] if v else []
-    if isinstance(v, (list, tuple)):
-        out: list[str] = []
-        for item in v:
-            u = unwrap_component_scalar(item)
-            if isinstance(u, str) and u:
-                out.append(u)
-            elif u is not None and not isinstance(u, (dict, list)):
-                s = str(u)
-                if s:
-                    out.append(s)
-        return out
-    return []
-
-
-def coerce_single_str(val: Any, default: str = "") -> str:
-    v = unwrap_component_scalar(val)
-    if v is None:
-        return default
-    if isinstance(v, list):
-        first = unwrap_component_scalar(v[0]) if v else None
-        return str(first) if first is not None else default
-    return str(v)
-
-
-def coerce_bool(val: Any, default: bool = False) -> bool:
-    v = unwrap_component_scalar(val)
-    if v is None or v == "":
-        return default
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, (int, float)):
-        return bool(v)
-    if isinstance(v, str):
-        s = v.strip().lower()
-        if s in ("true", "1", "yes"):
-            return True
-        if s in ("false", "0", "no", ""):
-            return False
-    return default
-
-
-def coerce_float(val: Any, default: float = 0.0) -> float:
-    v = unwrap_component_scalar(val)
-    if v is None or v == "":
-        return default
-    if isinstance(v, bool):
-        return float(v)
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return default
-
-
-def coerce_optional_float(val: Any) -> float | None:
-    v = unwrap_component_scalar(val)
-    if v is None or v == "":
-        return None
-    try:
-        f = float(v)
-        return f
-    except (TypeError, ValueError):
-        return None
-
-
-def coerce_int(val: Any, default: int = 0) -> int:
-    v = unwrap_component_scalar(val)
-    if v is None or v == "":
-        return default
-    try:
-        f = float(v)
-        if not math.isfinite(f):
-            return default
-        return int(round(f))
-    except (TypeError, ValueError):
-        return default
-
-
-def normalize_ci_level(val: Any, default: float = 0.95) -> float:
-    f = coerce_float(val, default)
-    if not math.isfinite(f) or f <= 0.0:
-        return default
-    if 1.0 < f < 100.0:
-        f = f / 100.0
-    if f >= 1.0:
-        return default
-    return f
-
-
-def normalize_opacity(val: Any, default: float = 0.5) -> float:
-    """Normalize QML opacity / PercentField values (`0..1` or `0..100`) to `[0.0, 1.0]`."""
-    f = coerce_float(val, default)
-    if not math.isfinite(f):
-        return default
-    if f > 1.0:
-        f = f / 100.0
-    return max(0.0, min(1.0, f))
-
-
 def normalize_smoothing(val: Any, default: float = 1.0) -> float:
     """Normalize QML violin smoothing PercentField (`100` -> `1.0`, `33` -> `0.33`, or already `0.33`/`1.0`)."""
-    f = coerce_float(val, default)
+    f = jasp.qml.coerce_float(val, default)
     if not math.isfinite(f) or f <= 0.0:
         return default
     if f > 5.0:
@@ -197,7 +38,7 @@ def parse_r_numeric_vec(raw: Any) -> list[float]:
         for item in raw:
             out.extend(parse_r_numeric_vec(item))
         return out
-    s = str(unwrap_component_scalar(raw) or "").strip()
+    s = str(jasp.qml.unwrap_component_scalar(raw) or "").strip()
     if not s:
         return []
     m = re.match(r"^c\s*\((.*)\)$", s, re.IGNORECASE | re.DOTALL)
@@ -218,162 +59,19 @@ def parse_r_numeric_vec(raw: Any) -> list[float]:
 
 def parse_csv_str_list(raw: Any) -> list[str]:
     """Parse comma-separated strings (e.g., Plot IDs or labels), keeping empty positions if needed."""
-    s = coerce_single_str(raw, "")
+    s = jasp.qml.coerce_single_str(raw, "")
     if not s.strip():
         return []
     return [part.strip() for part in s.split(",")]
 
 
-# ── Factor Levels & D11-Safe Labels / IDs ────────────────────────────────────
+# ── Factor Levels ────────────────────────────────────────────────────────────
 
 
 def ordered_levels_for_col(view: jasp.Dataset | jasp.DatasetView, col: str) -> list[str]:
     """Return canonical JASP factor level order (honoring `pl.Enum` manifest levels)."""
     series = view.select([col]).to_polars().get_column(col)
     return jasp.factor_levels(series, observed_only=False)
-
-
-_DURATION_TIME_UNIT_TO_US: dict[str, float] = {"ns": 1e-3, "us": 1.0, "ms": 1e3}
-_DURATION_UNIT_DIVISORS: dict[str, float] = {
-    "ms": 1_000.0,
-    "s": 1_000_000.0,
-    "min": 60_000_000.0,
-    "h": 3_600_000_000.0,
-    "d": 86_400_000_000.0,
-}
-_UTC_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
-
-
-def column_meta_to_dict(meta: jasp.ColumnMeta | None) -> dict[str, Any] | None:
-    """Serialize a `ColumnMeta` to a plain dict for CAS-safe step boundaries, or `None` if plain."""
-    if meta is None:
-        return None
-    has_rich = bool(
-        meta.semantic
-        or meta.currency_code
-        or meta.timezone
-        or meta.decimals is not None
-        or meta.duration_unit
-        or meta.unit_label
-        or meta.date_format
-        or meta.data_type in ("date", "datetime", "time", "duration", "decimal", "boolean")
-    )
-    if not has_rich:
-        return None
-    return {
-        "name": meta.name,
-        "display_name": meta.display_name,
-        "measure": meta.measure,
-        "data_type": meta.data_type,
-        "semantic": meta.semantic,
-        "currency_code": meta.currency_code,
-        "timezone": meta.timezone,
-        "decimals": meta.decimals,
-        "decimal_scale": meta.decimal_scale,
-        "duration_unit": meta.duration_unit,
-        "unit_label": meta.unit_label,
-        "date_format": meta.date_format,
-    }
-
-
-def is_temporal_column(
-    series: pl.Series,
-    meta: jasp.ColumnMeta | None = None,
-    declared_type: str = "",
-) -> bool:
-    """Return True when a column is a native Date or Datetime (and not forced nominal/ordinal)."""
-    dt_decl = declared_type.strip().lower()
-    if dt_decl in ("nominal", "ordinal"):
-        return False
-    if meta is not None and meta.data_type in ("date", "datetime"):
-        return True
-    return bool(series.dtype == pl.Date or isinstance(series.dtype, pl.Datetime))
-
-
-def series_to_str_list(series: pl.Series) -> list[str]:
-    """Safely convert any Polars Series (including `Duration`, `Date`, `Datetime`, `Boolean`) to strings."""
-    if isinstance(series.dtype, pl.Duration):
-        return ["" if v is None else str(v) for v in series.to_list()]
-    if series.dtype == pl.Date:
-        return ["" if v is None else v.isoformat() for v in series.to_list()]
-    if isinstance(series.dtype, pl.Datetime):
-        out: list[str] = []
-        for v in series.to_list():
-            if v is None:
-                out.append("")
-            elif isinstance(v, dt.datetime):
-                out.append(v.strftime("%Y-%m-%d %H:%M:%S") if v.second else v.strftime("%Y-%m-%d %H:%M"))
-            else:
-                out.append(str(v))
-        return out
-    return ["" if v is None else str(v) for v in series.cast(pl.String).to_list()]
-
-
-def series_to_numeric_float(
-    series: pl.Series,
-    meta: jasp.ColumnMeta | None = None,
-    *,
-    name: str | None = None,
-) -> pl.Series:
-    """Convert numeric, `Decimal`, `Duration` (scaled to `duration_unit` or seconds), or `Time` (seconds) to `Float64`."""
-    out_name = name if name is not None else series.name
-    if isinstance(series.dtype, pl.Duration):
-        tu = getattr(series.dtype, "time_unit", "us") or "us"
-        to_us = _DURATION_TIME_UNIT_TO_US.get(tu, 1.0)
-        du = meta.duration_unit if (meta is not None and meta.duration_unit in _DURATION_UNIT_DIVISORS) else "s"
-        divisor = _DURATION_UNIT_DIVISORS[du]
-        return (series.cast(pl.Int64).cast(pl.Float64) * (to_us / divisor)).alias(out_name)
-    if series.dtype == pl.Time:
-        # Polars Time stores nanoseconds since midnight -> seconds since midnight for Vega-Lite `vl_axis_format_for_meta`
-        return (series.cast(pl.Int64).cast(pl.Float64) / 1_000_000_000.0).alias(out_name)
-    return series.cast(pl.Float64, strict=False).alias(out_name)
-
-
-def series_to_epoch_seconds(series: pl.Series) -> list[float]:
-    """Convert a native `pl.Date` or `pl.Datetime` Series to UTC epoch seconds."""
-    out: list[float] = []
-    for v in series.to_list():
-        if v is None:
-            out.append(math.nan)
-        elif isinstance(v, dt.datetime):
-            v_utc = v.astimezone(dt.timezone.utc) if v.tzinfo else v.replace(tzinfo=dt.timezone.utc)
-            out.append((v_utc - _UTC_EPOCH).total_seconds())
-        elif isinstance(v, dt.date):
-            out.append((dt.datetime(v.year, v.month, v.day, tzinfo=dt.timezone.utc) - _UTC_EPOCH).total_seconds())
-        else:
-            out.append(math.nan)
-    return out
-
-
-def epoch_seconds_to_iso_utc(epoch_sec: float) -> str:
-    """Format UTC epoch seconds as an unambiguous RFC 3339 / ISO 8601 string for Vega-Lite temporal axes."""
-    d = _UTC_EPOCH + dt.timedelta(seconds=float(epoch_sec))
-    if d.microsecond:
-        return d.strftime("%Y-%m-%dT%H:%M:%S.") + f"{d.microsecond:06d}".rstrip("0") + "Z"
-    return d.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def safe_slug_id(prefix: str, text: str, idx: int) -> str:
-    """Create a D11-token-free deterministic ASCII node ID."""
-    decoded = jasp.decode(jasp.slug_node_id(text))
-    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", decoded).strip("_")
-    return f"{prefix}_{idx}_{cleaned}" if cleaned else f"{prefix}_{idx}"
-
-
-def is_numeric_column(series: pl.Series, declared_type: str = "") -> bool:
-    """Determine if a column should be treated as continuous/numeric vs categorical."""
-    dt_decl = declared_type.strip().lower()
-    if dt_decl in ("nominal", "ordinal"):
-        return False
-    if series.dtype == pl.Date or isinstance(series.dtype, pl.Datetime):
-        return False
-    if dt_decl == "scale":
-        return True
-    return bool(
-        series.dtype.is_numeric()
-        or isinstance(series.dtype, pl.Duration)
-        or series.dtype == pl.Time
-    )
 
 
 # ── Unified Palettes (JASP + ggsci/Flexplot + tidyplots) ─────────────────────

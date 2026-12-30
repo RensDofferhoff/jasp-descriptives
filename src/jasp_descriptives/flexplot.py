@@ -9,25 +9,19 @@ from typing import Any, Literal, Sequence
 import altair as alt
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from scipy import stats as sp_stats
 
 import jasp
 import jasp_graphs as jg
+from jasp.time import is_numeric_column
 from jasp_stats import r_quantile
 
 from ._common import (
-    coerce_float,
-    coerce_int,
-    coerce_single_str,
-    coerce_str_list,
     discrete_color_scale,
-    extract_qml_types,
     fit_smoother_1d,
-    is_numeric_column,
     ordered_levels_for_col,
     resolve_discrete_palette,
-    unwrap_jasp_float,
 )
 from .stats import fft_gaussian_kde, safe_mean, safe_std
 
@@ -35,58 +29,47 @@ from .stats import fft_gaussian_kde, safe_mean, safe_std
 # ── Options Model (1:1 parity with FlexplotForm.qml & flexplotWrapper.R) ─────
 
 
-class FlexplotOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    dependent: str = ""
-    dependent_types: list[str] = Field(default_factory=list, alias="dependent.types")
-    variables: list[str] = Field(default_factory=list)
-    variables_types: list[str] = Field(default_factory=list, alias="variables.types")
-    paneled_vars: list[str] = Field(default_factory=list, alias="paneledVars")
-    paneled_vars_types: list[str] = Field(default_factory=list, alias="paneledVars.types")
+class FlexplotOptions(jasp.OptionsModel):
+    dependent: jasp.QmlVar = ""
+    dependent_types: jasp.QmlVars = Field(default_factory=list, alias="dependent.types")
+    variables: jasp.QmlVars = Field(default_factory=list)
+    variables_types: jasp.QmlVars = Field(default_factory=list, alias="variables.types")
+    paneled_vars: jasp.QmlVars = Field(default_factory=list)
+    paneled_vars_types: jasp.QmlVars = Field(default_factory=list, alias="paneledVars.types")
 
     # Point controls
-    alpha: float = Field(default=0.4, ge=0.0, le=1.0)
-    jitx: float = Field(default=0.1, ge=0.0, le=0.5)
-    jity: float = Field(default=0.0, ge=0.0, le=0.5)
+    alpha: jasp.QmlFloat = Field(default=0.4, ge=0.0, le=1.0)
+    jitx: jasp.QmlFloat = Field(default=0.1, ge=0.0, le=0.5)
+    jity: jasp.QmlFloat = Field(default=0.0, ge=0.0, le=0.5)
 
     # Visual statistics
-    confidence: bool = False
+    confidence: jasp.QmlBool = False
     type: Literal["Loess", "Regression", "Quadratic", "Cubic", "None"] = "Loess"
     intervals: Literal["Quartiles", "Standard errors", "Standard deviations"] = "Quartiles"
 
     # Appearance & ghost lines
-    theme: str = "JASP"
-    palette: str = "GGplot Default"
-    bw: bool = False
-    ghost: bool = True
+    theme: jasp.QmlStr = "JASP"
+    palette: jasp.QmlStr = "GGplot Default"
+    bw: jasp.QmlBool = False
+    ghost: jasp.QmlBool = True
 
     # Plot labels
-    name_x: str = Field(default="", alias="nameX")
-    name_y: str = Field(default="", alias="nameY")
-    name_legend: str = Field(default="", alias="nameLegend")
-    name_cols: str = Field(default="", alias="nameCols")
-    name_rows: str = Field(default="", alias="nameRows")
+    name_x: jasp.QmlStr = ""
+    name_y: jasp.QmlStr = ""
+    name_legend: jasp.QmlStr = ""
+    name_cols: jasp.QmlStr = ""
+    name_rows: jasp.QmlStr = ""
 
     # Wrapper sizing
-    plot_width: int = Field(default=600, ge=100, le=2400, alias="plotWidth")
-    plot_height: int = Field(default=450, ge=100, le=2400, alias="plotHeight")
+    plot_width: jasp.QmlInt = Field(default=600, ge=100, le=2400)
+    plot_height: jasp.QmlInt = Field(default=450, ge=100, le=2400)
 
     @model_validator(mode="before")
     @classmethod
     def _coerce_qml(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return data
-        out = unwrap_jasp_float(dict(data))
-        for key, tkey in (
-            ("dependent", "dependent.types"),
-            ("variables", "variables.types"),
-            ("paneledVars", "paneledVars.types"),
-        ):
-            if key in out and tkey not in out and tkey.replace(".", "_") not in out:
-                t = extract_qml_types(out[key])
-                if t:
-                    out[tkey] = t
+        out = dict(data)
         # Friendly programmatic aliases
         if "fittedLineType" in out and "type" not in out:
             out["type"] = out["fittedLineType"]
@@ -118,42 +101,20 @@ class FlexplotOptions(BaseModel):
             out["intervals"] = imap.get(out["intervals"].strip().lower(), out["intervals"])
         return out
 
-    @field_validator("variables", "paneled_vars", "dependent_types", "variables_types", "paneled_vars_types", mode="before")
-    @classmethod
-    def _v_list(cls, v: Any) -> list[str]:
-        return coerce_str_list(v)
-
-    @field_validator(
-        "dependent",
-        "theme",
-        "palette",
-        "name_x",
-        "name_y",
-        "name_legend",
-        "name_cols",
-        "name_rows",
-        mode="before",
-    )
-    @classmethod
-    def _v_str(cls, v: Any) -> str:
-        return coerce_single_str(v)
-
     @field_validator("alpha", mode="before")
     @classmethod
     def _v_alpha(cls, v: Any) -> float:
-        f = coerce_float(v, 0.4)
-        return max(0.0, min(1.0, f))
+        return max(0.0, min(1.0, jasp.qml.coerce_float(v, 0.4)))
 
     @field_validator("jitx", "jity", mode="before")
     @classmethod
     def _v_jit(cls, v: Any) -> float:
-        f = coerce_float(v, 0.0)
-        return max(0.0, min(0.5, f))
+        return max(0.0, min(0.5, jasp.qml.coerce_float(v, 0.0)))
 
     @field_validator("plot_width", "plot_height", mode="before")
     @classmethod
     def _v_dim(cls, v: Any) -> int:
-        return max(100, coerce_int(v, 480))
+        return max(100, jasp.qml.coerce_int(v, 480))
 
 
 # ── Continuous Variable Binning (Tertiles) & Beeswarm Jitter ─────────────────
