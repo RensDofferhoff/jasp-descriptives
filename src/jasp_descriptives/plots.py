@@ -15,6 +15,7 @@ import polars as pl
 from scipy import stats as sp_stats
 
 import jasp_graphs as jg
+from jasp_stats.timeseries import loess_1d as _loess_1d, loess_eval_weights as _loess_eval_weights
 
 from .stats import (
     fft_gaussian_kde,
@@ -72,139 +73,6 @@ def _order_unique(observed: Sequence[str], preferred_order: Sequence[str] | None
                 out.append(x)
         return out
     return sorted(present)
-
-
-def _loess_eval_weights(
-    x: np.ndarray,
-    x0: float,
-    q: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute neighbor indices and smoother weight row `l(x0)` for Cleveland LOESS (degree=2 fallback 1)."""
-    n = len(x)
-    dist = np.abs(x - x0)
-    idx = np.argsort(dist, kind="mergesort")[:q]
-    d_max = float(dist[idx[-1]])
-    if d_max <= 0.0:
-        row = np.zeros(n, dtype=np.float64)
-        row[idx] = 1.0 / len(idx)
-        return idx, row
-
-    u = dist[idx] / d_max
-    w = np.where(u < 1.0, (1.0 - u**3) ** 3, 0.0)
-    if int(np.sum(w > 0.0)) < min(3, q):
-        u = dist[idx] / (d_max * 1.0001)
-        w = (1.0 - u**3) ** 3
-
-    x_sub = x[idx]
-    xw = (x_sub - x0) / d_max
-    n_uniq = int(np.unique(x_sub[w > 0.0]).size)
-    deg = 2 if (n_uniq >= 3 and q >= 4) else (1 if n_uniq >= 2 else 0)
-
-    while deg >= 1:
-        cols = [np.ones(len(idx), dtype=np.float64), xw]
-        if deg == 2:
-            cols.append(xw * xw)
-        X = np.column_stack(cols)
-        XtW = X.T * w
-        XtWX = XtW @ X
-        e0 = np.zeros(deg + 1, dtype=np.float64)
-        e0[0] = 1.0
-        try:
-            cond = float(np.linalg.cond(XtWX))
-            if math.isfinite(cond) and cond < 1e10:
-                c = np.linalg.solve(XtWX, e0)
-                row = np.zeros(n, dtype=np.float64)
-                row[idx] = c @ XtW
-                return idx, row
-        except np.linalg.LinAlgError:
-            pass
-        deg -= 1
-
-    w_sum = float(np.sum(w))
-    row = np.zeros(n, dtype=np.float64)
-    row[idx] = w / w_sum if w_sum > 0.0 else (1.0 / len(idx))
-    return idx, row
-
-
-def _loess_1d(
-    x: np.ndarray,
-    y: np.ndarray,
-    x_eval: np.ndarray,
-    *,
-    span: float = 0.75,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """Cleveland degree=2 local polynomial regression (LOESS) with exact t-SE & effective df."""
-    n = len(x)
-    if n < 3:
-        if n == 2 and float(np.ptp(x)) > 0.0:
-            slope, intercept = np.polyfit(x, y, 1)
-            y_hat = intercept + slope * x_eval
-        else:
-            y_hat = np.full(len(x_eval), float(np.mean(y)), dtype=np.float64)
-        return y_hat, np.zeros_like(y_hat), 1.0
-
-    y_mid = 0.5 * (float(np.min(y)) + float(np.max(y)))
-    y_scale = float(np.max(np.abs(y - y_mid)))
-    ys = (y - y_mid) / y_scale if (y_scale > 0.0 and math.isfinite(y_scale)) else np.zeros_like(y)
-
-    q = max(3, min(n, int(math.floor(span * n))))
-    y_hat = np.empty(len(x_eval), dtype=np.float64)
-    se_hat = np.empty(len(x_eval), dtype=np.float64)
-
-    if n <= 1000:
-        L = np.vstack([_loess_eval_weights(x, float(xi), q)[1] for xi in x])
-        r = ys - (L @ ys)
-        I_L = np.eye(n, dtype=np.float64) - L
-        M = I_L.T @ I_L
-        delta1 = max(1.0, float(np.trace(M)))
-        delta2 = max(1.0, float(np.sum(M * M)))
-        df_eff = max(1.0, (delta1 * delta1) / delta2)
-        s = math.sqrt(max(0.0, float(np.sum(r * r)) / delta1))
-        for idx, x0 in enumerate(x_eval.tolist()):
-            _, l0 = _loess_eval_weights(x, float(x0), q)
-            y_hat[idx] = y_mid + float(l0 @ ys) * y_scale
-            se_hat[idx] = (s * math.sqrt(max(0.0, float(np.sum(l0 * l0))))) * y_scale
-        return y_hat, se_hat, df_eff
-
-    df_eff = float(max(1, n - 4))
-    for idx, x0 in enumerate(x_eval.tolist()):
-        dist = np.abs(x - float(x0))
-        order = np.argpartition(dist, q - 1)[:q]
-        d_max = float(np.max(dist[order]))
-        if d_max <= 0.0:
-            y_hat[idx] = safe_mean(y[order])
-            se_hat[idx] = safe_std(y[order], ddof=1) / math.sqrt(q) if q > 1 else 0.0
-            continue
-        u = dist[order] / (d_max * 1.0001)
-        w = (1.0 - u**3) ** 3
-        x_sub = x[order]
-        xw = (x_sub - float(x0)) / d_max
-        yw = ys[order]
-        n_uniq = int(np.unique(x_sub).size)
-        deg = 2 if (n_uniq >= 3 and q >= 4) else (1 if n_uniq >= 2 else 0)
-        if deg == 0:
-            y_hat[idx] = y_mid + float(np.average(yw, weights=w)) * y_scale
-            se_hat[idx] = 0.0
-            continue
-        cols = [np.ones(q, dtype=np.float64), xw] + ([xw * xw] if deg == 2 else [])
-        X = np.column_stack(cols)
-        xtwx = (X.T * w) @ X
-        xtw2x = (X.T * (w * w)) @ X
-        xtwy = (X.T * w) @ yw
-        try:
-            reg = xtwx + 1e-12 * np.eye(deg + 1)
-            beta = np.linalg.solve(reg, xtwy)
-            resid = yw - (X @ beta)
-            eff_df = max(1.0, float(np.sum(w)) - (deg + 1))
-            s2 = float(np.sum(w * resid * resid)) / eff_df
-            inv_xtwx = np.linalg.inv(reg)
-            cov = inv_xtwx @ xtw2x @ inv_xtwx
-            y_hat[idx] = y_mid + float(beta[0]) * y_scale
-            se_hat[idx] = math.sqrt(max(0.0, s2 * float(cov[0, 0]))) * y_scale
-        except np.linalg.LinAlgError:
-            y_hat[idx] = y_mid + float(np.average(yw, weights=w)) * y_scale
-            se_hat[idx] = 0.0
-    return y_hat, se_hat, df_eff
 
 
 def distribution_histogram(

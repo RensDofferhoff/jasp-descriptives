@@ -7,16 +7,17 @@ import math
 from typing import Any, Literal, Sequence
 
 import numpy as np
-from jasp_graphs import histogram_bin_edges
+from jasp_graphs import bw_nrd0, fft_gaussian_kde, histogram_bin_edges
 from jasp_stats import (
     QuantileType,
-    bw_nrd0,
     ordinal_quantile,
     ordinal_quantile_type,
     r_quantile,
     r_quantile_scalar,
     shapiro_wilk,
 )
+from jasp_stats.correlations import safe_corrcoef_pair
+from jasp_stats.moments import safe_cov_pair, safe_mean, safe_std, safe_var
 from scipy import stats as sp_stats
 
 AssociationUse = Literal["everything", "complete.obs", "pairwise.complete.obs"]
@@ -25,167 +26,7 @@ SpreadCiMethod = Literal["chiSquaredModel", "bootstrap"]
 
 _ORDINAL_SUPPORTED_QTYPES = frozenset({1, 3})
 
-
-def safe_mean(values: np.ndarray) -> float:
-    """Overflow-safe arithmetic mean for finite arrays."""
-    arr = np.asarray(values, dtype=np.float64)
-    n = len(arr)
-    if n == 0:
-        return math.nan
-    with np.errstate(over="ignore", invalid="ignore"):
-        mu = float(np.mean(arr))
-    if math.isfinite(mu):
-        return mu
-    scale = float(np.max(np.abs(arr)))
-    if scale == 0.0 or not math.isfinite(scale):
-        return math.nan
-    return float(np.mean(arr / scale)) * scale
-
-
-def safe_std(values: np.ndarray, *, ddof: int = 1) -> float:
-    """Scale-invariant standard deviation that avoids overflow/underflow on extreme scales."""
-    arr = np.asarray(values, dtype=np.float64)
-    n = len(arr)
-    if n <= ddof or not bool(np.all(np.isfinite(arr))):
-        return math.nan
-    if bool(np.all(arr == arr[0])):
-        return 0.0
-    mu = safe_mean(arr)
-    if not math.isfinite(mu):
-        return math.nan
-    d = arr - mu
-    scale = float(np.max(np.abs(d)))
-    if scale == 0.0:
-        return 0.0
-    if not math.isfinite(scale):
-        return math.nan
-    ds = d / scale
-    return float(scale * math.sqrt(float(np.dot(ds, ds)) / (n - ddof)))
-
-
-def safe_var(values: np.ndarray, *, ddof: int = 1) -> float:
-    """Scale-safe sample variance (returns Inf without warning only when sd^2 genuinely overflows float64)."""
-    sd = safe_std(values, ddof=ddof)
-    if not math.isfinite(sd):
-        return math.nan
-    with np.errstate(over="ignore"):
-        return float(sd * sd)
-
-
-def safe_bw_nrd0(values: np.ndarray) -> float:
-    """Scale-invariant Silverman rule-of-thumb bandwidth matching R `stats::bw.nrd0`."""
-    arr = np.asarray(values, dtype=np.float64)
-    arr = arr[np.isfinite(arr)]
-    n = len(arr)
-    if n < 2:
-        return 1.0
-    if bool(np.all(arr == arr[0])):
-        lo = abs(float(arr[0])) if abs(float(arr[0])) > 0.0 else 1.0
-        return 0.9 * lo * (n ** (-0.2))
-    mu = safe_mean(arr)
-    d = arr - mu
-    scale = float(np.max(np.abs(d)))
-    if scale == 0.0 or not math.isfinite(scale):
-        return 1.0
-    return float(bw_nrd0(d / scale)) * scale
-
-
-def safe_corrcoef_pair(xi: np.ndarray, xj: np.ndarray) -> float:
-    """Scale-invariant Pearson correlation between two equal-length finite arrays."""
-    n = len(xi)
-    if n < 2:
-        return math.nan
-    di = xi - safe_mean(xi)
-    dj = xj - safe_mean(xj)
-    si = float(np.max(np.abs(di)))
-    sj = float(np.max(np.abs(dj)))
-    if si == 0.0 or sj == 0.0 or not (math.isfinite(si) and math.isfinite(sj)):
-        return math.nan
-    ui = di / si
-    uj = dj / sj
-    denom = math.sqrt(float(np.dot(ui, ui)) * float(np.dot(uj, uj)))
-    if denom == 0.0 or not math.isfinite(denom):
-        return math.nan
-    r = float(np.dot(ui, uj)) / denom
-    return float(max(-1.0, min(1.0, r)))
-
-
-def safe_cov_pair(xi: np.ndarray, xj: np.ndarray, *, ddof: int = 1) -> float:
-    """Scale-safe sample covariance between two equal-length finite arrays."""
-    n = len(xi)
-    if n <= ddof:
-        return math.nan
-    di = xi - safe_mean(xi)
-    dj = xj - safe_mean(xj)
-    si = float(np.max(np.abs(di)))
-    sj = float(np.max(np.abs(dj)))
-    if si == 0.0 or sj == 0.0:
-        return 0.0
-    if not (math.isfinite(si) and math.isfinite(sj)):
-        return math.nan
-    ui = di / si
-    uj = dj / sj
-    scaled_cov = float(np.dot(ui, uj)) / (n - ddof)
-    with np.errstate(over="ignore"):
-        return float((scaled_cov * si) * sj)
-
-
-def fft_gaussian_kde(
-    values: np.ndarray,
-    *,
-    n_grid: int = 512,
-    bw: float | None = None,
-    cut: float = 3.0,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """Fast O(N + M log M) binned FFT Gaussian KDE matching R `stats::density.default`.
-
-    Returns `(x_grid, y_density, bandwidth)`.
-    """
-    arr = np.asarray(values, dtype=np.float64)
-    arr = arr[np.isfinite(arr)]
-    n = len(arr)
-    if n < 2:
-        raise ValueError("KDE requires at least 2 finite values")
-    bandwidth = bw if (bw is not None and bw > 0.0) else safe_bw_nrd0(arr)
-    if bandwidth <= 0.0 or not math.isfinite(bandwidth):
-        raise ValueError("KDE bandwidth must be positive and finite")
-
-    # Standardize to O(1) coordinates so FFT frequency / step arithmetic never overflows or underflows.
-    mu = safe_mean(arr)
-    d = arr - mu
-    scale = max(float(np.max(np.abs(d))), bandwidth)
-    if scale <= 0.0 or not math.isfinite(scale):
-        scale = 1.0
-    u = d / scale
-    bw_u = bandwidth / scale
-
-    lo = float(u.min()) - cut * bw_u
-    hi = float(u.max()) + cut * bw_u
-    if hi <= lo:
-        hi = lo + 1.0
-    # R pads the FFT grid by `2 * n_grid` with linear binning (`massdist`).
-    m = 1
-    while m < n_grid:
-        m <<= 1
-    step = (hi - lo) / (m - 1)
-    # Linearly bin observations onto grid indices [0, m-1]
-    pos = (u - lo) / step
-    idx_lo = np.floor(pos).astype(np.int64)
-    frac = pos - idx_lo
-    weights = np.zeros(2 * m, dtype=np.float64)
-    valid_lo = (idx_lo >= 0) & (idx_lo < m)
-    valid_hi = (idx_lo + 1 >= 0) & (idx_lo + 1 < m)
-    np.add.at(weights, idx_lo[valid_lo], (1.0 - frac[valid_lo]) / n)
-    np.add.at(weights, idx_lo[valid_hi] + 1, frac[valid_hi] / n)
-
-    # Exact Gaussian kernel in frequency domain (mirrors R `density.default` kords)
-    kords = np.fft.fftfreq(2 * m, d=step)
-    kernel_ft = np.exp(-2.0 * (math.pi * bw_u * kords) ** 2)
-    y_full = np.fft.ifft(np.fft.fft(weights) * kernel_ft).real / step
-    with np.errstate(over="ignore", under="ignore"):
-        y_grid = np.maximum(0.0, y_full[:m]) / scale
-    x_grid = mu + np.linspace(lo, hi, m) * scale
-    return x_grid, y_grid, bandwidth
+safe_bw_nrd0 = bw_nrd0
 
 
 def compute_mode_continuous(values: np.ndarray) -> tuple[float, int]:
