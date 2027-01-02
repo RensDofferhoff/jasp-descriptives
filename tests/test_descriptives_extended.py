@@ -1116,3 +1116,51 @@ def test_d11_encoded_unicode_numeric_factors_and_jasp_float_envelopes(tmp_path: 
         {"variables": ["Score (A+B)"], "percentileValues": [{"$jaspFloat": "NaN"}]}
     )
     assert len(opts_d.percentile_values) == 1 and math.isnan(opts_d.percentile_values[0])
+
+
+def test_p1_plot_builder_mean_dot_stroke_and_raincloud_box_with_mean_ci() -> None:
+    """Regression: Plot Builder mean dots preserve theme stroke; raincloud keeps box when meanInterval=True."""
+    df = _make_grouped_dataset(n=48)
+
+    # 1. Plot Builder box+violin+mean dot must NOT emit `"stroke": null`
+    r_pb = jasp.testing.run(
+        jasp_plot_builder,
+        df,
+        {
+            "PlotBuilderTab": [
+                {
+                    "value": "BoxViolinMean",
+                    "variableXPlotBuilder": "prim",
+                    "variableYPlotBuilder": "y1",
+                    "addBoxplot": True,
+                    "addViolin": True,
+                    "addMeanDot": True,
+                }
+            ]
+        },
+        record_stream=False,
+    )
+    pb_plots = _nodes_by_type(r_pb.document, "plot")
+    assert len(pb_plots) == 1
+    assert '"stroke": null' not in json.dumps(pb_plots[0]["spec"])
+
+    # 2. Raincloud with showBox=True AND meanInterval=True must still emit boxplot `rect` layer
+    r_rc = jasp.testing.run(
+        raincloud_plots,
+        df,
+        {
+            "dependentVariables": ["y1"],
+            "primaryFactor": "prim",
+            "showBox": True,
+            "mean": True,
+            "meanInterval": True,
+        },
+        record_stream=False,
+    )
+    rc_plots = _nodes_by_type(r_rc.document, "plot")
+    assert len(rc_plots) == 1
+    rc_marks = [
+        (ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"])
+        for ly in rc_plots[0]["spec"]["layer"]
+    ]
+    assert "rect" in rc_marks, "Boxplot rect layer must remain visible alongside mean interval"

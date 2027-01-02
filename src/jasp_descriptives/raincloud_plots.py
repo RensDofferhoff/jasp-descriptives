@@ -666,8 +666,8 @@ def build_raincloud_plot_step(
         sides = ["r"] * n_clouds
         err_custom_sides = custom_sides_flag
 
-    # Custom / computed mean intervals
-    eff_show_box = show_box and not (mean_interval or mean_interval_custom)
+    # Custom / computed mean intervals (Classic renders boxplots alongside mean+CI when showBox=True)
+    eff_show_box = show_box
     intervals_map: dict[tuple[str, str], dict[str, float]] = {}
     custom_interval_ok = False
     if show_mean and mean_interval_custom:

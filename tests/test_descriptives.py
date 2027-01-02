@@ -1497,5 +1497,91 @@ def test_p0_dot_plot_no_clipping_and_clean_y_axis() -> None:
     assert spec_s["encoding"]["x"]["axis"]["labelAngle"] == 0
 
 
+def test_p1_visual_parity_heatmap_pareto_likert() -> None:
+    """Regression suite for Descriptives P1 plot fixes (viridis contrast, dual-axis Pareto, Likert)."""
+    df = pl.DataFrame(
+        {
+            "val": [0.0, 0.25, 0.85, 1.0],
+            "row_c": pl.Series("row_c", ["R1", "R1", "R2", "R2"], dtype=pl.Enum(["R1", "R2"])),
+            "col_c": pl.Series("col_c", ["C1", "C2", "C1", "C2"], dtype=pl.Enum(["C1", "C2"])),
+            "cat": pl.Series("cat", ["A", "A", "B", "C"], dtype=pl.Enum(["A", "B", "C"])),
+            "lik": pl.Series("lik", ["1", "2", "3", "2"], dtype=pl.Enum(["1", "2", "3"])),
+        }
+    )
+
+    # 1. Heatmap with viridis palette: dark low cells get white text, bright high cells get dark text
+    r_hm = jasp.testing.run(
+        descriptives,
+        df,
+        {
+            "variables": ["val"],
+            "heatmapPlot": True,
+            "heatmapHorizontalAxis": "col_c",
+            "heatmapVerticalAxis": "row_c",
+            "heatmapDisplayValue": True,
+            "colorPalette": "viridis",
+        },
+        record_stream=False,
+    )
+    hm_spec = next(p["spec"] for p in _nodes_by_type(r_hm.document, "plot") if p["id"].startswith("heat_"))
+    assert hm_spec.get("resolve", {}).get("scale", {}).get("color") == "independent"
+    hm_rows = next(iter(hm_spec["datasets"].values()))
+    by_val = {round(float(r["value"]), 2): r["text_color"] for r in hm_rows}
+    assert by_val[0.0] == "#ffffff"
+    assert by_val[0.25] == "#ffffff"
+    assert by_val[0.85] == "#0f172a"
+    assert by_val[1.0] == "#0f172a"
+
+    # 2. Pareto plot: dual independent y-axes (Counts + Percentage (%) right axis) and unclipped points
+    r_par = jasp.testing.run(
+        descriptives,
+        df,
+        {
+            "variables": {"value": ["cat"], "types": ["nominal"]},
+            "paretoPlot": True,
+            "paretoPlotRule": True,
+            "paretoPlotRuleCi": 80,
+        },
+        record_stream=False,
+    )
+    par_spec = next(p["spec"] for p in _nodes_by_type(r_par.document, "plot") if p["id"].startswith("pareto_"))
+    assert par_spec["resolve"]["scale"]["y"] == "independent"
+    par_json = json.dumps(par_spec)
+    assert '"Counts"' in par_json and '"Percentage (%)"' in par_json and '"right"' in par_json
+    # Flatten top-level + nested right-axis layers to inspect point clip=False
+    flat_par: list[dict[str, Any]] = []
+    for ly in par_spec["layer"]:
+        flat_par.extend(ly["layer"] if "layer" in ly else [ly])
+    pt_layers = [
+        ly for ly in flat_par
+        if (ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"]) == "point"
+    ]
+    assert pt_layers and pt_layers[0]["mark"].get("clip") is False
+
+    # 3. Likert plot: dashed zero rule is Layer 0 BEHIND opaque bars, with symmetric positive ticks
+    r_lik = jasp.testing.run(
+        descriptives,
+        df,
+        {
+            "variables": {"value": ["lik"], "types": ["ordinal"]},
+            "likertPlot": True,
+            "likertPlotAssumeVariablesSameLevel": True,
+        },
+        record_stream=False,
+    )
+    lik_spec = next(p["spec"] for p in _nodes_by_type(r_lik.document, "plot") if p["id"].startswith("likert_"))
+    lik_layers = lik_spec["layer"]
+    first_mark = lik_layers[0]["mark"]["type"] if isinstance(lik_layers[0]["mark"], dict) else lik_layers[0]["mark"]
+    assert first_mark == "rule", "Zero line rule must be Layer 0 behind bars"
+    bar_layers = [
+        ly for ly in lik_layers
+        if (ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"]) == "bar"
+    ]
+    assert bar_layers and bar_layers[0]["mark"].get("opacity") == 1.0
+    x_axis = bar_layers[0]["encoding"]["x"]["axis"]
+    assert x_axis["values"] == [-100, -50, 0, 50, 100]
+    assert x_axis["labelExpr"] == "abs(datum.value)"
+
+
 
 

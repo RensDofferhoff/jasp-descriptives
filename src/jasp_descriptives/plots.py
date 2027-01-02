@@ -584,7 +584,7 @@ def pareto_plot_chart(
     width: int = 480,
     height: int = 320,
 ) -> alt.LayerChart:
-    """Pareto chart via canonical `jg.pareto_plot`."""
+    """Dual-axis Pareto chart (left Counts bars + right Percentage (%) cumulative line)."""
     pairs = [
         (str(c), float(v))
         for c, v in zip(categories, counts)
@@ -592,21 +592,96 @@ def pareto_plot_chart(
     ]
     if not pairs:
         raise ValueError("No non-missing values for Pareto plot")
+    pairs.sort(key=lambda kv: -kv[1])
     tot = sum(v for _, v in pairs)
     if tot <= 0.0:
         raise ValueError("Total count must be positive for Pareto plot")
 
     cats = [c for c, _ in pairs]
     cnts = [v for _, v in pairs]
-    return jg.pareto_plot(
-        cats,
-        cnts,
-        category_label=_decode(variable_name),
-        count_label="Counts",
-        cum_label="Cumulative %",
-        show_rule_80=show_rule,
-        width=width,
-        height=height,
+    cum_pcts: list[float] = []
+    running = 0.0
+    for v in cnts:
+        running += v
+        cum_pcts.append(100.0 * running / tot)
+
+    x_title = _decode(variable_name)
+    df = pl.DataFrame(
+        {
+            "category": cats,
+            "count": cnts,
+            "cum_pct": cum_pcts,
+            "rank": list(range(len(cats))),
+        }
+    )
+
+    x_axis = alt.Axis(labelAngle=-45) if tilt_labels else alt.Axis()
+    x_enc = alt.X("category:N", title=x_title, sort=cats, axis=x_axis)
+    y_cnt_enc = alt.Y(
+        "count:Q",
+        title="Counts",
+        scale=alt.Scale(domain=[0.0, float(tot)], nice=False),
+        axis=alt.Axis(orient="left"),
+    )
+    y_pct_enc = alt.Y(
+        "cum_pct:Q",
+        title="Percentage (%)",
+        scale=alt.Scale(domain=[0.0, 100.0], nice=False),
+        axis=alt.Axis(orient="right", grid=False, values=[0, 20, 40, 60, 80, 100]),
+    )
+
+    bars = (
+        alt.Chart(df)
+        .mark_bar(color="#999999", opacity=0.65, strokeWidth=0.8, clip=True)
+        .encode(
+            x=x_enc,
+            y=y_cnt_enc,
+            tooltip=[
+                alt.Tooltip("category:N", title=x_title),
+                alt.Tooltip("count:Q", title="Counts"),
+                alt.Tooltip("cum_pct:Q", format=".1f", title="Cumulative %"),
+            ],
+        )
+    )
+
+    right_layers: list[alt.Chart] = [
+        alt.Chart(df)
+        .mark_line(color="#D55E00", strokeWidth=2.0, clip=True)
+        .encode(
+            x=x_enc,
+            y=y_pct_enc,
+            order=alt.Order("rank:Q"),
+            tooltip=[
+                alt.Tooltip("category:N", title=x_title),
+                alt.Tooltip("cum_pct:Q", format=".1f", title="Cumulative %"),
+            ],
+        ),
+        alt.Chart(df)
+        .mark_point(filled=True, color="#D55E00", size=55, clip=False)
+        .encode(
+            x=x_enc,
+            y=y_pct_enc,
+            tooltip=[
+                alt.Tooltip("category:N", title=x_title),
+                alt.Tooltip("count:Q", title="Counts"),
+                alt.Tooltip("cum_pct:Q", format=".1f", title="Cumulative %"),
+            ],
+        ),
+    ]
+
+    if show_rule:
+        rule_pct = max(0.0, min(100.0, float(rule_ci) * 100.0))
+        right_layers.insert(
+            0,
+            alt.Chart(pl.DataFrame({"cum_pct": [rule_pct]}))
+            .mark_rule(color="#D55E00", strokeDash=[5, 4], opacity=0.75, strokeWidth=1.4, clip=True)
+            .encode(y=y_pct_enc),
+        )
+
+    return (
+        alt.layer(bars, alt.layer(*right_layers))
+        .resolve_scale(y="independent")
+        .properties(width=width, height=height)
     )
 
 
@@ -619,7 +694,7 @@ def likert_plot_chart(
     width: int = 520,
     height: int | None = None,
 ) -> alt.LayerChart:
-    """Diverging centered horizontal stacked Likert percentage bar chart via `jg.likert_plot`."""
+    """Diverging centered horizontal stacked Likert chart with symmetric positive % ticks."""
     n_levels = len(levels)
     if n_levels < 2:
         raise ValueError("Items must have 2 or more levels!")
@@ -628,21 +703,108 @@ def likert_plot_chart(
 
     items_ordered = [_decode(k) for k in item_pcts.keys()]
     level_strs = [str(lv) for lv in levels]
-    mat = [list(pcts) for pcts in item_pcts.values()]
+    has_center = (n_levels % 2) == 1
+    mid_idx = n_levels // 2
 
-    return jg.likert_plot(
-        items=items_ordered,
-        categories=level_strs,
-        percentages=mat,
-        item_order=items_ordered,
-        category_order=level_strs,
-        color_palette=_normalize_palette(color_palette),
-        show_labels=True,
-        x_label="Percentage",
-        y_label="",
-        width=width,
-        height=height,
+    bar_rows: list[dict[str, Any]] = []
+    left_lbls: list[dict[str, Any]] = []
+    center_lbls: list[dict[str, Any]] = []
+    right_lbls: list[dict[str, Any]] = []
+
+    for item_lbl, raw_pcts in zip(items_ordered, item_pcts.values()):
+        pcts = [float(p) if math.isfinite(float(p)) else 0.0 for p in raw_pcts]
+        if len(pcts) < n_levels:
+            pcts.extend([0.0] * (n_levels - len(pcts)))
+        pcts = pcts[:n_levels]
+        tot = sum(pcts)
+        if tot > 0.0 and abs(tot - 100.0) > 1e-6:
+            pcts = [100.0 * p / tot for p in pcts]
+
+        center_half = 0.5 * pcts[mid_idx] if has_center else 0.0
+        neg_sum = sum(pcts[:mid_idx])
+        pos_start_idx = mid_idx + 1 if has_center else mid_idx
+        pos_sum = sum(pcts[pos_start_idx:])
+
+        cursor = -(neg_sum + center_half)
+        for c_idx in range(n_levels):
+            w = pcts[c_idx]
+            x0 = cursor
+            x1 = cursor + w
+            cursor = x1
+            bar_rows.append(
+                {
+                    "item": item_lbl,
+                    "category": level_strs[c_idx],
+                    "order": c_idx,
+                    "pct": w,
+                    "x0": x0,
+                    "x1": x1,
+                }
+            )
+
+        left_lbls.append({"item": item_lbl, "x": -104.0, "label": f"{round(neg_sum):.0f}%"})
+        right_lbls.append({"item": item_lbl, "x": 104.0, "label": f"{round(pos_sum):.0f}%"})
+        if has_center:
+            center_lbls.append({"item": item_lbl, "x": 0.0, "label": f"{round(pcts[mid_idx]):.0f}%"})
+
+    fsize = {"small": 10, "normal": 11, "large": 13}.get(str(font_size).strip().lower(), 11)
+    eff_height = int(height) if height is not None else max(180, 48 * len(items_ordered) + 80)
+
+    x_scale = alt.Scale(domain=[-120.0, 120.0], nice=False)
+    x_axis = alt.Axis(values=[-100, -50, 0, 50, 100], labelExpr="abs(datum.value)")
+    x_bar_enc = alt.X("x0:Q", title="Percentage", scale=x_scale, axis=x_axis)
+    x_pt_enc = alt.X("x:Q", title="Percentage", scale=x_scale, axis=x_axis)
+    y_enc = alt.Y("item:N", title="", sort=items_ordered)
+
+    pal_scale = _discrete_palette_scale(color_palette or "ggplot2", level_strs)
+
+    # Layer 0: dashed zero reference line BEHIND opaque bars so it never slices through center % text
+    zero_rule = (
+        alt.Chart(pl.DataFrame({"x": [0.0]}))
+        .mark_rule(strokeDash=[4, 4], opacity=0.65, clip=True)
+        .encode(x=x_pt_enc)
     )
+    bars = (
+        alt.Chart(pl.DataFrame(bar_rows))
+        .mark_bar(opacity=1.0, strokeWidth=0.6, clip=True)
+        .encode(
+            x=x_bar_enc,
+            x2="x1:Q",
+            y=y_enc,
+            color=alt.Color(
+                "category:N",
+                title=None,
+                sort=level_strs,
+                scale=pal_scale,
+                legend=alt.Legend(orient="bottom"),
+            ),
+            order=alt.Order("order:Q"),
+            tooltip=[
+                alt.Tooltip("item:N", title="Item"),
+                alt.Tooltip("category:N", title="Response"),
+                alt.Tooltip("pct:Q", format=".1f", title="Percentage"),
+            ],
+        )
+    )
+    left_txt = (
+        alt.Chart(pl.DataFrame(left_lbls))
+        .mark_text(align="right", fontSize=fsize, clip=True)
+        .encode(x=x_pt_enc, y=y_enc, text="label:N")
+    )
+    right_txt = (
+        alt.Chart(pl.DataFrame(right_lbls))
+        .mark_text(align="left", fontSize=fsize, clip=True)
+        .encode(x=x_pt_enc, y=y_enc, text="label:N")
+    )
+    layers: list[alt.Chart] = [zero_rule, bars, left_txt, right_txt]
+    if center_lbls:
+        layers.append(
+            alt.Chart(pl.DataFrame(center_lbls))
+            .mark_text(align="center", fontSize=fsize, fontWeight="bold", clip=True)
+            .encode(x=x_pt_enc, y=y_enc, text="label:N")
+        )
+
+    return alt.layer(*layers).properties(width=width, height=eff_height)
 
 
 def custom_frequency_plot(
@@ -919,7 +1081,8 @@ def tile_heatmap_chart(
         if not has_any:
             raise ValueError("No non-missing values for heatmap")
 
-        return jg.heatmap(
+        scheme = _heatmap_color_scheme(color_palette)
+        chart = jg.heatmap(
             row_labels=y_levels,
             col_labels=x_levels,
             values=mat,
@@ -928,13 +1091,75 @@ def tile_heatmap_chart(
             y_label=y_title,
             annotate=display_value,
             value_format=".0f" if stat == "length" else ".2f",
-            color_scheme=_heatmap_color_scheme(color_palette),
+            color_scheme=scheme,
             domain_mid=None,
             auto_text_color=True,
             font_size=fsize,
             width=w_px,
             height=h_px,
         )
+        if display_value and scheme == "viridis":
+            # Viridis runs dark purple (low) -> bright yellow (high), opposite of blues/greys.
+            fin_vals = mat[np.isfinite(mat)]
+            vmin = float(np.min(fin_vals)) if len(fin_vals) else 0.0
+            vmax = float(np.max(fin_vals)) if len(fin_vals) else 1.0
+            span = vmax - vmin if vmax > vmin else 1.0
+            rows_v: list[dict[str, Any]] = []
+            fmt_s = "{:.0f}" if stat == "length" else "{:.2f}"
+            for ri, rk in enumerate(y_levels):
+                for ci, ck in enumerate(x_levels):
+                    vv = float(mat[ri, ci])
+                    if not math.isfinite(vv):
+                        continue
+                    t = (vv - vmin) / span
+                    rows_v.append(
+                        {
+                            "row": rk,
+                            "col": ck,
+                            "value": vv,
+                            "plot_val": vv,
+                            "text": fmt_s.format(vv),
+                            "text_color": "#0f172a" if t >= 0.62 else "#ffffff",
+                        }
+                    )
+            df_v = pl.DataFrame(rows_v)
+            x_enc_v = alt.X("col:N", title=x_title, sort=x_levels)
+            y_enc_v = alt.Y("row:N", title=y_title, sort=y_levels)
+            tiles_v = (
+                alt.Chart(df_v)
+                .mark_rect()
+                .encode(
+                    x=x_enc_v,
+                    y=y_enc_v,
+                    color=alt.Color(
+                        "plot_val:Q",
+                        title=v_title,
+                        scale=alt.Scale(scheme="viridis"),
+                        legend=alt.Legend(title=v_title) if show_legend else None,
+                    ),
+                    tooltip=[
+                        alt.Tooltip("row:N", title=y_title),
+                        alt.Tooltip("col:N", title=x_title),
+                        alt.Tooltip("value:Q", format=".0f" if stat == "length" else ".2f", title=v_title),
+                    ],
+                )
+            )
+            txt_v = (
+                alt.Chart(df_v)
+                .mark_text(baseline="middle", fontSize=fsize)
+                .encode(
+                    x=x_enc_v,
+                    y=y_enc_v,
+                    text="text:N",
+                    color=alt.Color("text_color:N", scale=None, legend=None),
+                )
+            )
+            return (
+                alt.layer(tiles_v, txt_v)
+                .resolve_scale(color="independent")
+                .properties(width=w_px, height=h_px)
+            )
+        return chart
 
     # Discrete modal / identity heatmap
     rows: list[dict[str, Any]] = []

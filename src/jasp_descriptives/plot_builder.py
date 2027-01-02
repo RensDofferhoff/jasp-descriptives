@@ -1826,7 +1826,7 @@ def _render_single_panel(
                     )
                 ]
         if want_dot:
-            stroke_d = "#222222" if blk_dot else ("#FFFFFF" if wht_dot else None)
+            stroke_d: Any = "#222222" if blk_dot else ("#FFFFFF" if wht_dot else alt.Undefined)
             layer_builders[f"{stat_key}_dot"] = [
                 alt.Chart(sdf)
                 .mark_circle(size=max(24.0, sz_dot ** 2 * 3.5), opacity=a_dot, stroke=stroke_d, clip=True)
