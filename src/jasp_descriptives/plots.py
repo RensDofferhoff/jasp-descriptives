@@ -319,17 +319,6 @@ def boxplot_chart(
         width=width,
         height=height,
     )
-    if show_violin:
-        # Split violin area marks per group so `use_color_palette=False` (constant fill)
-        # never stitches polygons horizontally across separate groups.
-        fixed_layers: list[Any] = []
-        for sub in chart.layer:
-            mark = sub.mark
-            mark_type = mark if isinstance(mark, str) else getattr(mark, "type", None)
-            if mark_type == "area":
-                sub = sub.encode(detail=alt.Detail("group:N"))
-            fixed_layers.append(sub)
-        chart = alt.layer(*fixed_layers).properties(width=width, height=height)
     return chart
 
 
