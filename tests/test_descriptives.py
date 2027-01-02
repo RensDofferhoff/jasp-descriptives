@@ -1411,4 +1411,91 @@ def test_descriptives_unstructured_text_fast_path_and_explicit_nominal_cast() ->
     assert "freq_0" in cast_tables
 
 
+def test_p0_violin_boxplot_per_group_detail_uncolored() -> None:
+    """Multi-group violin boxplot with boxPlotColourPalette=False encodes detail='group' so violins never bridge."""
+    rng = np.random.default_rng(114)
+    n_per = 25
+    df = pl.DataFrame(
+        {
+            "Response (ms)": np.concatenate([rng.normal(268.0, 15.0, n_per), rng.normal(239.0, 14.0, n_per)]).tolist(),
+            "Arm (\u03b1/\u03b2)": pl.Series(
+                "Arm (\u03b1/\u03b2)",
+                ["Zebra"] * n_per + ["Alpha"] * n_per,
+                dtype=pl.Enum(["Zebra", "Alpha"]),
+            ),
+        }
+    )
+    res = jasp.testing.run(
+        descriptives,
+        df,
+        {
+            "variables": ["Response (ms)"],
+            "splitBy": "Arm (\u03b1/\u03b2)",
+            "boxPlot": True,
+            "boxPlotBoxPlot": True,
+            "boxPlotViolin": True,
+            "boxPlotColourPalette": False,
+        },
+        record_stream=False,
+    )
+    assert res.document.status == "complete"
+    box_node = next(p for p in _nodes_by_type(res.document, "plot") if p["id"].startswith("box_"))
+    layers = box_node["spec"]["layer"]
+    area_layers = [
+        ly for ly in layers
+        if (ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"]) == "area"
+    ]
+    assert len(area_layers) == 1
+    enc = area_layers[0]["encoding"]
+    assert enc["detail"]["field"] == "group"
+    assert enc["detail"]["type"] == "nominal"
+    assert "Zebra" in enc["x"]["axis"]["labelExpr"] and "Alpha" in enc["x"]["axis"]["labelExpr"]
+
+
+def test_p0_dot_plot_no_clipping_and_clean_y_axis() -> None:
+    """Continuous and categorical dot plots pad y-domain above max stack and suppress the bare y-axis line."""
+    rng = np.random.default_rng(104)
+    df = pl.DataFrame(
+        {
+            "x": rng.normal(15.0, 3.0, 60).tolist(),
+            "strata": pl.Series(
+                "strata",
+                ["West"] * 30 + ["East"] * 30,
+                dtype=pl.Enum(["West", "East"]),
+            ),
+        }
+    )
+    res = jasp.testing.run(
+        descriptives,
+        df,
+        {"variables": ["x", "strata"], "dotPlot": True},
+        record_stream=False,
+    )
+    assert res.document.status == "complete"
+    dot_plots = [p for p in _nodes_by_type(res.document, "plot") if p["id"].startswith("dot_")]
+    assert len(dot_plots) == 2
+
+    # Continuous dot plot (x)
+    spec_x = dot_plots[0]["spec"]
+    rows_x = next(iter(spec_x["datasets"].values()))
+    max_x = max(r["stack"] for r in rows_x)
+    y_enc_x = spec_x["encoding"]["y"]
+    assert y_enc_x["axis"] is None
+    assert y_enc_x["scale"]["domain"][0] == 0.0
+    assert y_enc_x["scale"]["domain"][1] > max_x
+
+    # Categorical dot plot (strata)
+    spec_s = dot_plots[1]["spec"]
+    rows_s = next(iter(spec_s["datasets"].values()))
+    max_s = max(r["stack"] for r in rows_s)
+    assert max_s == 30
+    y_enc_s = spec_s["encoding"]["y"]
+    assert y_enc_s["axis"] is None
+    assert y_enc_s["scale"]["domain"][0] == 0.0
+    assert y_enc_s["scale"]["domain"][1] > max_s
+    assert spec_s["encoding"]["x"]["sort"] == ["West", "East"]
+    assert spec_s["encoding"]["x"]["axis"]["labelAngle"] == 0
+
+
+
 

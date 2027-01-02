@@ -298,7 +298,7 @@ def boxplot_chart(
         raise ValueError("No finite observations available")
 
     unique_groups = _order_unique(grp_arr, group_order)
-    return jg.box_plot(
+    chart = jg.box_plot(
         groups=grp_arr,
         values=val_arr,
         row_ids=rid_arr,
@@ -319,6 +319,18 @@ def boxplot_chart(
         width=width,
         height=height,
     )
+    if show_violin:
+        # Split violin area marks per group so `use_color_palette=False` (constant fill)
+        # never stitches polygons horizontally across separate groups.
+        fixed_layers: list[Any] = []
+        for sub in chart.layer:
+            mark = sub.mark
+            mark_type = mark if isinstance(mark, str) else getattr(mark, "type", None)
+            if mark_type == "area":
+                sub = sub.encode(detail=alt.Detail("group:N"))
+            fixed_layers.append(sub)
+        chart = alt.layer(*fixed_layers).properties(width=width, height=height)
+    return chart
 
 
 def interval_plot_chart(
@@ -447,6 +459,12 @@ def dot_plot(
             c = stack_counts.get(bc, 0) + 1
             stack_counts[bc] = c
             rows.append({"_row_id": rid, "x": bc, "value": xv, "stack": c})
+        max_stack = max(stack_counts.values(), default=1)
+        y_top = float(max_stack + max(1.5, math.ceil(max_stack * 0.12)))
+        step_px = float(height) / y_top
+        max_diam = max(4.0, 0.80 * step_px)
+        base_size = min(44, max(12, int(math.pi * (max_diam / 2.0) ** 2)))
+        sel_size = min(70, max(base_size + 12, int(base_size * 1.55)))
         df = pl.DataFrame(rows)
         sel = alt.selection_point(name="jasp_select", fields=["_row_id"], toggle=True)
         return (
@@ -454,9 +472,9 @@ def dot_plot(
             .mark_circle(clip=True)
             .encode(
                 x=alt.X("x:Q", title=x_title, scale=alt.Scale(zero=False)),
-                y=alt.Y("stack:Q", title=None, axis=alt.Axis(labels=False, ticks=False, grid=False)),
+                y=alt.Y("stack:Q", title=None, axis=None, scale=alt.Scale(domain=[0.0, y_top])),
                 opacity=alt.when(sel).then(alt.value(0.9)).otherwise(alt.value(0.25)),
-                size=alt.when(sel).then(alt.value(70)).otherwise(alt.value(44)),
+                size=alt.when(sel).then(alt.value(sel_size)).otherwise(alt.value(base_size)),
                 tooltip=[
                     alt.Tooltip("_row_id:Q", title="Row"),
                     alt.Tooltip("value:Q", format=".3f", title=x_title),
@@ -475,16 +493,24 @@ def dot_plot(
         c = stack_counts_cat.get(cat, 0) + 1
         stack_counts_cat[cat] = c
         rows_cat.append({"_row_id": rid, "category": cat, "stack": c})
+    max_stack_cat = max(stack_counts_cat.values(), default=1)
+    y_top_cat = float(max_stack_cat + max(1.5, math.ceil(max_stack_cat * 0.12)))
+    step_px_cat = float(height) / y_top_cat
+    max_diam_cat = max(4.0, 0.80 * step_px_cat)
+    base_size_cat = min(44, max(12, int(math.pi * (max_diam_cat / 2.0) ** 2)))
+    sel_size_cat = min(70, max(base_size_cat + 12, int(base_size_cat * 1.55)))
+    compact_labels = len(order) <= 8 and max((len(lv) for lv in order), default=0) <= 14
+    x_axis_cat = alt.Axis(labelAngle=0) if compact_labels else alt.Undefined
     df_cat = pl.DataFrame(rows_cat)
     sel = alt.selection_point(name="jasp_select", fields=["_row_id"], toggle=True)
     return (
         alt.Chart(df_cat)
         .mark_circle(clip=True)
         .encode(
-            x=alt.X("category:N", title=x_title, sort=order),
-            y=alt.Y("stack:Q", title=None, axis=alt.Axis(labels=False, ticks=False, grid=False)),
+            x=alt.X("category:N", title=x_title, sort=order, axis=x_axis_cat),
+            y=alt.Y("stack:Q", title=None, axis=None, scale=alt.Scale(domain=[0.0, y_top_cat])),
             opacity=alt.when(sel).then(alt.value(0.9)).otherwise(alt.value(0.25)),
-            size=alt.when(sel).then(alt.value(70)).otherwise(alt.value(44)),
+            size=alt.when(sel).then(alt.value(sel_size_cat)).otherwise(alt.value(base_size_cat)),
             tooltip=[
                 alt.Tooltip("_row_id:Q", title="Row"),
                 alt.Tooltip("category:N", title=x_title),
