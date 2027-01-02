@@ -531,34 +531,343 @@ def scatter_plot_chart(
     width: int = 460,
     height: int = 340,
 ) -> alt.Chart | alt.LayerChart | alt.VConcatChart | alt.HConcatChart:
-    """Pairwise scatter plot with regression + CI band + marginals via `jg.scatter`."""
+    """Pairwise scatter plot with degree-2 LOESS / OLS regression, Dark-safe CI band,
+    padded nice axis domains (preventing points below rangeframe spines), and marginals.
+    """
+    x_lbl = _decode(x_label)
+    y_lbl = _decode(y_label)
+    g_lbl = _decode(group_label) if group_label else "Group"
+    if regression_type not in ("linear", "smooth"):
+        raise ValueError("regression_type must be 'linear' or 'smooth'")
+    if plot_above not in ("density", "histogram", "none") or plot_right not in ("density", "histogram", "none"):
+        raise ValueError("plot_above and plot_right must be 'density', 'histogram', or 'none'")
+
+    ci_lvl = float(ci_level)
+    if math.isfinite(ci_lvl) and 1.0 < ci_lvl < 100.0:
+        ci_lvl = ci_lvl / 100.0
+    if not math.isfinite(ci_lvl) or ci_lvl <= 0.0 or ci_lvl >= 1.0:
+        ci_lvl = 0.95
+
     x_arr = np.asarray(x, dtype=np.float64)
     y_arr = np.asarray(y, dtype=np.float64)
+    if len(x_arr) != len(y_arr) or len(x_arr) == 0:
+        raise ValueError("Scatter plot requires non-empty equal-length x and y")
+    rids = [int(r) for r in row_ids] if row_ids is not None else list(range(len(x_arr)))
+    grp_vals = [str(g) for g in groups] if groups is not None else None
+
     mask = np.isfinite(x_arr) & np.isfinite(y_arr)
     if int(np.sum(mask)) < 2:
         raise ValueError("Scatter plot requires at least 2 complete observations")
 
-    return jg.scatter(
-        x_arr,
-        y_arr,
-        row_ids=row_ids,
-        groups=groups,
-        group_order=group_order,
-        color_palette=_normalize_palette(color_palette),
-        x_label=_decode(x_label),
-        y_label=_decode(y_label),
-        group_label=_decode(group_label) if group_label else "Group",
-        add_regression=add_regression,
-        regression_type=regression_type,
-        show_ci=add_ci,
-        ci_level=ci_level,
-        show_legend=show_legend,
-        plot_above=plot_above,
-        plot_right=plot_right,
-        selectable=True,
-        width=width,
-        height=height,
-    )
+    x_clean = x_arr[mask].tolist()
+    y_clean = y_arr[mask].tolist()
+    rids_clean = [r for r, ok in zip(rids, mask.tolist()) if ok]
+
+    unique_groups: list[str] | None = None
+    color_enc: alt.Color | None = None
+    g_clean: list[str] | None = None
+    if grp_vals is not None:
+        g_clean = [g for g, ok in zip(grp_vals, mask.tolist()) if ok]
+        obs_g = set(g_clean)
+        unique_groups = []
+        if group_order is not None:
+            for g in group_order:
+                gs = str(g)
+                if gs in obs_g and gs not in unique_groups:
+                    unique_groups.append(gs)
+        for g in g_clean:
+            if g not in unique_groups:
+                unique_groups.append(g)
+        pal = jg.resolve_palette(_normalize_palette(color_palette))
+        ckw: dict[str, object] = {
+            "title": g_lbl,
+            "sort": unique_groups,
+            "legend": alt.Legend(title=g_lbl) if show_legend else None,
+        }
+        if pal:
+            ckw["scale"] = alt.Scale(domain=unique_groups, range=pal)
+        color_enc = alt.Color("group:N", **ckw)
+
+    # Compute regression / degree-2 LOESS curves first so y-domain encloses points + CI bands
+    reg_rows: list[dict[str, object]] = []
+    if add_regression and len(x_clean) >= 2:
+        subsets: list[tuple[str | None, np.ndarray, np.ndarray]] = []
+        xa_all = np.asarray(x_clean, dtype=np.float64)
+        ya_all = np.asarray(y_clean, dtype=np.float64)
+        if unique_groups is not None and g_clean is not None:
+            for gn in unique_groups:
+                idx = [i for i, gv in enumerate(g_clean) if gv == gn]
+                subsets.append((gn, xa_all[idx], ya_all[idx]))
+        else:
+            subsets.append((None, xa_all, ya_all))
+
+        z_crit = float(sp_stats.norm.ppf(0.5 + 0.5 * ci_lvl))
+        for g_name, xs, ys in subsets:
+            if len(xs) < 2:
+                continue
+            sx = float(np.max(np.abs(xs)))
+            sy = float(np.max(np.abs(ys)))
+            scale_x = sx if (math.isfinite(sx) and (sx >= 1e100 or (0.0 < sx <= 1e-100))) else 1.0
+            scale_y = sy if (math.isfinite(sy) and (sy >= 1e100 or (0.0 < sy <= 1e-100))) else 1.0
+            xs_s = xs / scale_x if scale_x != 1.0 else xs
+            ys_s = ys / scale_y if scale_y != 1.0 else ys
+            x_mean_s = float(np.mean(xs_s))
+            sxx_s = float(np.sum((xs_s - x_mean_s) ** 2))
+            if not math.isfinite(sxx_s) or sxx_s <= 0.0:
+                continue
+            grid = np.linspace(float(xs.min()), float(xs.max()), 80)
+            grid_s = grid / scale_x if scale_x != 1.0 else grid
+
+            yhat: np.ndarray | None = None
+            se_arr: np.ndarray | None = None
+            crit = z_crit
+            if regression_type == "smooth" and len(xs) >= 5:
+                try:
+                    yh_lo, se_lo, _ = _loess_1d(xs, ys, grid, span=0.75)
+                    keep = np.isfinite(yh_lo)
+                    if int(np.sum(keep)) >= 2:
+                        grid = grid[keep]
+                        yhat = yh_lo[keep]
+                        se_arr = np.where(np.isfinite(se_lo[keep]), se_lo[keep], 0.0)
+                except Exception:
+                    yhat = None
+
+            if yhat is None:
+                y_mean_s = float(np.mean(ys_s))
+                slope_s = float(np.sum((xs_s - x_mean_s) * (ys_s - y_mean_s)) / sxx_s)
+                intercept_s = y_mean_s - slope_s * x_mean_s
+                yhat = (intercept_s + slope_s * grid_s) * scale_y
+                if add_ci and len(xs) >= 3:
+                    resid_s = ys_s - (intercept_s + slope_s * xs_s)
+                    s2_s = float(np.sum(resid_s * resid_s)) / float(len(xs) - 2)
+                    se_arr = (
+                        np.sqrt(np.maximum(s2_s * (1.0 / len(xs) + ((grid_s - x_mean_s) ** 2) / sxx_s), 0.0))
+                        * scale_y
+                    )
+                    crit = float(sp_stats.t.ppf(0.5 + 0.5 * ci_lvl, df=len(xs) - 2))
+
+            for xv, yv, sev in zip(
+                grid.tolist(),
+                yhat.tolist(),
+                (se_arr.tolist() if se_arr is not None else [0.0] * len(grid)),
+            ):
+                r: dict[str, object] = {"x": xv, "y": yv}
+                if g_name is not None:
+                    r["group"] = g_name
+                if add_ci and se_arr is not None:
+                    half = crit * float(sev)
+                    r["lo"] = yv - half
+                    r["hi"] = yv + half
+                reg_rows.append(r)
+
+    x_min, x_max = min(x_clean), max(x_clean)
+    y_min_pt, y_max_pt = min(y_clean), max(y_clean)
+    y_span_pt = max(y_max_pt - y_min_pt, 1e-6)
+    y_lo_all = y_min_pt
+    y_hi_all = y_max_pt
+    if add_ci and reg_rows:
+        clamp_lo = y_min_pt - 0.5 * y_span_pt
+        clamp_hi = y_max_pt + 0.5 * y_span_pt
+        for r in reg_rows:
+            lo_v = r.get("lo")
+            hi_v = r.get("hi")
+            if isinstance(lo_v, (int, float)) and math.isfinite(lo_v):
+                y_lo_all = min(y_lo_all, max(clamp_lo, float(lo_v)))
+            if isinstance(hi_v, (int, float)) and math.isfinite(hi_v):
+                y_hi_all = max(y_hi_all, min(clamp_hi, float(hi_v)))
+
+    x_pad = (x_max - x_min) * 0.05 if x_max > x_min else 1e-6
+    y_pad = (y_hi_all - y_lo_all) * 0.05 if y_hi_all > y_lo_all else 1e-6
+    x_dom = [x_min - x_pad, x_max + x_pad]
+    y_dom = [y_lo_all - y_pad, y_hi_all + y_pad]
+    x_scale = alt.Scale(domain=x_dom, zero=False, nice=True)
+    y_scale = alt.Scale(domain=y_dom, zero=False, nice=True)
+
+    data: dict[str, list[object]] = {"_row_id": rids_clean, "x": x_clean, "y": y_clean}
+    tooltips: list[alt.Tooltip] = [
+        alt.Tooltip("_row_id:Q", title="Row"),
+        alt.Tooltip("x:Q", format=".3f", title=x_lbl),
+        alt.Tooltip("y:Q", format=".3f", title=y_lbl),
+    ]
+    if g_clean is not None:
+        data["group"] = g_clean
+        tooltips.insert(1, alt.Tooltip("group:N", title=g_lbl))
+
+    sel = alt.selection_point(name="jasp_select", fields=["_row_id"], toggle=True)
+    enc: dict[str, object] = {
+        "x": alt.X("x:Q", title=x_lbl, scale=x_scale),
+        "y": alt.Y("y:Q", title=y_lbl, scale=y_scale),
+        "tooltip": tooltips,
+        "opacity": alt.when(sel).then(alt.value(0.92)).otherwise(alt.value(0.2)),
+        "size": alt.when(sel).then(alt.value(65)).otherwise(alt.value(36)),
+    }
+    if color_enc is not None:
+        enc["color"] = color_enc
+
+    pts = alt.Chart(pl.DataFrame(data)).mark_circle(clip=True).encode(**enc).add_params(sel)
+
+    main_layers: list[alt.Chart] = []
+    reg_band: alt.Chart | None = None
+    reg_line: alt.Chart | None = None
+    if reg_rows:
+        reg_df = pl.DataFrame(reg_rows)
+        if add_ci and "lo" in reg_df.columns:
+            band_enc: dict[str, object] = {
+                "x": alt.X("x:Q", scale=x_scale),
+                "y": alt.Y("lo:Q", scale=y_scale),
+                "y2": "hi:Q",
+            }
+            if color_enc is not None:
+                band_enc["color"] = color_enc
+            reg_band = alt.Chart(reg_df).mark_area(opacity=0.30, clip=True).encode(**band_enc)
+        line_enc: dict[str, object] = {
+            "x": alt.X("x:Q", scale=x_scale),
+            "y": alt.Y("y:Q", scale=y_scale),
+        }
+        if color_enc is not None:
+            line_enc["color"] = color_enc
+        reg_line = alt.Chart(reg_df).mark_line(strokeWidth=2.0, clip=True).encode(**line_enc)
+
+    if reg_band is not None:
+        main_layers.append(reg_band)
+    main_layers.append(pts)
+    if reg_line is not None:
+        main_layers.append(reg_line)
+
+    if len(main_layers) == 1:
+        main_chart: alt.Chart | alt.LayerChart = main_layers[0].properties(width=width, height=height)
+    else:
+        mc = alt.layer(*main_layers).properties(width=width, height=height)
+        if color_enc is not None:
+            mc = mc.resolve_scale(color="shared").resolve_legend(color="shared")
+        main_chart = mc
+
+    has_marginals = plot_above != "none" or plot_right != "none"
+    if not has_marginals:
+        return main_chart
+
+    def _build_marginal(arr_vals: list[float], kind: str, vertical: bool, dom: list[float]) -> alt.Chart | alt.LayerChart | None:
+        if kind == "none" or len(arr_vals) < 2:
+            return None
+        m_size = 76
+        arr_np = np.asarray(arr_vals, dtype=np.float64)
+        dom_scale = alt.Scale(domain=dom, zero=False, nice=True)
+        loop_g: list[str | None] = list(unique_groups) if unique_groups is not None else [None]
+
+        arr_sd = safe_std(arr_np, ddof=1)
+        if kind == "density" and math.isfinite(arr_sd) and arr_sd > 0.0:
+            m_rows: list[dict[str, object]] = []
+            for g in loop_g:
+                if g is not None and g_clean is not None:
+                    ga = np.asarray([v for v, gv in zip(arr_vals, g_clean) if gv == g], dtype=np.float64)
+                else:
+                    ga = arr_np
+                ga_sd = safe_std(ga, ddof=1)
+                if len(ga) < 2 or not math.isfinite(ga_sd) or ga_sd == 0.0:
+                    continue
+                grid_m = np.linspace(dom[0], dom[1], 128)
+                dens = jg.gaussian_kde(ga, grid_m)
+                for xv, dv in zip(grid_m.tolist(), dens.tolist()):
+                    row: dict[str, object] = {"v": xv, "d": dv}
+                    if g is not None:
+                        row["group"] = g
+                    m_rows.append(row)
+            if not m_rows:
+                return None
+            mdf = pl.DataFrame(m_rows)
+            ckw_m: dict[str, object] = {"color": color_enc} if color_enc is not None else {}
+            if vertical:
+                area_r = alt.Chart(mdf).mark_area(orient="horizontal", opacity=0.35, clip=True).encode(
+                    y=alt.Y("v:Q", axis=None, scale=dom_scale),
+                    x=alt.X("d:Q", axis=None, stack=None),
+                    **ckw_m,
+                )
+                line_r = alt.Chart(mdf).mark_line(strokeWidth=1.6, clip=True).encode(
+                    y=alt.Y("v:Q", axis=None, scale=dom_scale),
+                    x=alt.X("d:Q", axis=None),
+                    order="v:Q",
+                    **ckw_m,
+                )
+                return alt.layer(area_r, line_r).properties(width=m_size, height=height)
+            return (
+                alt.Chart(mdf)
+                .mark_area(opacity=0.35, clip=True, line={"strokeWidth": 1.6})
+                .encode(
+                    x=alt.X("v:Q", axis=None, scale=dom_scale),
+                    y=alt.Y("d:Q", axis=None, stack=None),
+                    **ckw_m,
+                )
+                .properties(width=width, height=m_size)
+            )
+
+        if kind == "histogram":
+            nb = max(2, int(math.ceil(math.log2(len(arr_np)) + 1.0)))
+            edges = (
+                np.linspace(float(arr_np.min()), float(arr_np.max()), nb + 1)
+                if (math.isfinite(arr_sd) and arr_sd > 0.0)
+                else np.array([float(arr_np[0]) - 0.5, float(arr_np[0]) + 0.5])
+            )
+            h_rows: list[dict[str, object]] = []
+            for g in loop_g:
+                if g is not None and g_clean is not None:
+                    ga = np.asarray([v for v, gv in zip(arr_vals, g_clean) if gv == g], dtype=np.float64)
+                else:
+                    ga = arr_np
+                if len(ga) == 0:
+                    continue
+                cnts, _ = np.histogram(ga, bins=edges)
+                for b0, b1, c in zip(edges[:-1].tolist(), edges[1:].tolist(), cnts.astype(int).tolist()):
+                    row_h: dict[str, object] = {"b0": b0, "b1": b1, "c": c}
+                    if g is not None:
+                        row_h["group"] = g
+                    h_rows.append(row_h)
+            if not h_rows:
+                return None
+            hdf = pl.DataFrame(h_rows)
+            h_op = 0.45 if color_enc is not None else 0.75
+            ckw_h: dict[str, object] = {"color": color_enc} if color_enc is not None else {}
+            if vertical:
+                return (
+                    alt.Chart(hdf)
+                    .mark_bar(opacity=h_op, clip=True, strokeWidth=0.5)
+                    .encode(
+                        y=alt.Y("b0:Q", bin=alt.Bin(binned=True), axis=None, scale=dom_scale),
+                        y2="b1:Q",
+                        x=alt.X("c:Q", axis=None, stack=None),
+                        **ckw_h,
+                    )
+                    .properties(width=m_size, height=height)
+                )
+            return (
+                alt.Chart(hdf)
+                .mark_bar(opacity=h_op, clip=True, strokeWidth=0.5)
+                .encode(
+                    x=alt.X("b0:Q", bin=alt.Bin(binned=True), axis=None, scale=dom_scale),
+                    x2="b1:Q",
+                    y=alt.Y("c:Q", axis=None, stack=None),
+                    **ckw_h,
+                )
+                .properties(width=width, height=m_size)
+            )
+        return None
+
+    top_chart = _build_marginal(x_clean, plot_above, vertical=False, dom=x_dom)
+    right_chart = _build_marginal(y_clean, plot_right, vertical=True, dom=y_dom)
+
+    out: alt.Chart | alt.LayerChart | alt.VConcatChart | alt.HConcatChart
+    if top_chart is None and right_chart is None:
+        out = main_chart
+    elif top_chart is not None and right_chart is None:
+        out = alt.vconcat(top_chart, main_chart, spacing=4)
+    elif top_chart is None and right_chart is not None:
+        out = alt.hconcat(main_chart, right_chart, spacing=4)
+    else:
+        assert top_chart is not None and right_chart is not None
+        out = alt.vconcat(top_chart, alt.hconcat(main_chart, right_chart, spacing=4), spacing=4)
+
+    if color_enc is not None and (top_chart is not None or right_chart is not None):
+        out = out.resolve_scale(color="shared").resolve_legend(color="shared")
+    return out
 
 
 def pareto_plot_chart(

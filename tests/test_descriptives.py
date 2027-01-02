@@ -1583,5 +1583,53 @@ def test_p1_visual_parity_heatmap_pareto_likert() -> None:
     assert x_axis["labelExpr"] == "abs(datum.value)"
 
 
+def test_wave7_descriptives_smooth_scatter_loess_domain_and_dark_ribbon() -> None:
+    """Wave 7 P1 fix: degree-2 LOESS parity, nice padded y-domain enclosing outliers, Dark-safe CI ribbon."""
+    rng = np.random.default_rng(714)
+    x_a = np.linspace(210.0, 267.0, 25)
+    y_a = 28.0 - 0.015 * (x_a - 250.0) ** 2 + rng.normal(0.0, 2.0, size=25)
+    y_a[2] = 9.4  # Low point that previously sat below y=10 axis spine
+    x_z = np.linspace(240.0, 300.0, 25)
+    y_z = 22.0 + 0.05 * (x_z - 240.0) + rng.normal(0.0, 2.0, size=25)
+    df = pl.DataFrame(
+        {
+            "Response (ms)": np.concatenate([x_a, x_z]),
+            "Pre-Test \u03bc": np.concatenate([y_a, y_z]),
+            "Arm (\u03b1/\u03b2)": pl.Series(["Alpha"] * 25 + ["Zebra"] * 25, dtype=pl.Enum(["Zebra", "Alpha"])),
+        }
+    )
+    res = jasp.testing.run(
+        descriptives,
+        df,
+        {
+            "variables": ["Response (ms)", "Pre-Test \u03bc"],
+            "splitBy": {"value": "Arm (\u03b1/\u03b2)", "types": ["nominal"]},
+            "scatterPlot": True,
+            "scatterPlotRegressionLine": True,
+            "scatterPlotRegressionLineType": "smooth",
+            "scatterPlotRegressionLineCi": True,
+            "scatterPlotGraphTypeAbove": "histogram",
+            "scatterPlotGraphTypeRight": "none",
+            "scatterPlotLegend": False,
+        },
+        record_stream=False,
+    )
+    spec = next(p["spec"] for p in _nodes_by_type(res.document, "plot") if p["id"].startswith("scat_"))
+    top_x_sc = spec["vconcat"][0]["encoding"]["x"]["scale"]
+    main_layers = spec["vconcat"][1]["layer"]
+    ribbon = main_layers[0]
+    pts = main_layers[1]
+    assert top_x_sc == pts["encoding"]["x"]["scale"]
+    assert top_x_sc.get("nice") is True
+    y_sc = pts["encoding"]["y"]["scale"]
+    assert y_sc.get("nice") is True
+    assert y_sc["domain"][0] < 9.4
+    assert ribbon["mark"]["type"] == "area"
+    assert ribbon["mark"]["opacity"] >= 0.28
+    # Factor order preserved
+    assert pts["encoding"]["color"]["sort"] == ["Zebra", "Alpha"]
+
+
+
 
 
